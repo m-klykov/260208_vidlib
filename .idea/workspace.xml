@@ -4,10 +4,13 @@
     <option name="autoReloadType" value="SELECTIVE" />
   </component>
   <component name="ChangeListManager">
-    <list default="true" id="15755ab8-a5ee-46e6-bc25-792b1a0fedbd" name="Changes" comment="wpoint triang and view">
+    <list default="true" id="15755ab8-a5ee-46e6-bc25-792b1a0fedbd" name="Changes" comment="wpoint side view">
+      <change afterPath="$PROJECT_DIR$/CLAUDE.md" afterDir="false" />
+      <change afterPath="$PROJECT_DIR$/vidlab/f_slam_tracker2.py" afterDir="false" />
+      <change afterPath="$PROJECT_DIR$/vidlab/m_slam_long.py" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/.idea/workspace.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/workspace.xml" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/vidlab/f_slam_tracker.py" beforeDir="false" afterPath="$PROJECT_DIR$/vidlab/f_slam_tracker.py" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/vidlab/m_slam_cv2d.py" beforeDir="false" afterPath="$PROJECT_DIR$/vidlab/m_slam_cv2d.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/vidlab/m_project_ext.py" beforeDir="false" afterPath="$PROJECT_DIR$/vidlab/m_project_ext.py" afterDir="false" />
     </list>
     <option name="SHOW_DIALOG" value="false" />
     <option name="HIGHLIGHT_CONFLICTS" value="true" />
@@ -101,14 +104,6 @@
       <option name="number" value="Default" />
       <option name="presentableId" value="Default" />
       <updated>1770555790742</updated>
-    </task>
-    <task id="LOCAL-00019" summary="bw and crop filter, base for crop overlay">
-      <option name="closed" value="true" />
-      <created>1770679562775</created>
-      <option name="number" value="00019" />
-      <option name="presentableId" value="LOCAL-00019" />
-      <option name="project" value="LOCAL" />
-      <updated>1770679562775</updated>
     </task>
     <task id="LOCAL-00020" summary="worket crop overley mouse editing">
       <option name="closed" value="true" />
@@ -494,11 +489,18 @@
       <option name="project" value="LOCAL" />
       <updated>1773965344115</updated>
     </task>
-    <option name="localTasksCounter" value="68" />
+    <task id="LOCAL-00068" summary="wpoint side view">
+      <option name="closed" value="true" />
+      <created>1773973766643</created>
+      <option name="number" value="00068" />
+      <option name="presentableId" value="LOCAL-00068" />
+      <option name="project" value="LOCAL" />
+      <updated>1773973766643</updated>
+    </task>
+    <option name="localTasksCounter" value="69" />
     <servers />
   </component>
   <component name="VcsManagerConfiguration">
-    <MESSAGE value="crop refactor" />
     <MESSAGE value="filter param animation" />
     <MESSAGE value="show and edit traectory" />
     <MESSAGE value="rіght mouse delete points" />
@@ -523,7 +525,8 @@
     <MESSAGE value="fix slam add point cnt, del dtpricated filters" />
     <MESSAGE value="age telemerty, age weight for dows djr cam tracking" />
     <MESSAGE value="wpoint triang and view" />
-    <option name="LAST_COMMIT_MESSAGE" value="wpoint triang and view" />
+    <MESSAGE value="wpoint side view" />
+    <option name="LAST_COMMIT_MESSAGE" value="wpoint side view" />
   </component>
   <component name="XDebuggerManager">
     <breakpoint-manager>

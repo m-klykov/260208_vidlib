@@ -11,12 +11,15 @@ from .m_slam_cv2d import SlamCv2dModel
 DATA_VERSION = 5
 
 class FilterSlamTracker(FilterAsyncBase):
+    model_class = SlamCv2dModel  # потомки подменяют модель SLAM
+    filter_name = "SLAM Tracker"
+
     def __init__(self, num, cache_dir, params=None):
         # Создаем временную модель, чтобы забрать метаданные параметров
-        self.interactive_model = SlamCv2dModel(is_batch_mode=False)
+        self.interactive_model = self.model_class(is_batch_mode=False)
 
         super().__init__(num, cache_dir, params)
-        self.name = "SLAM Tracker"
+        self.name = self.filter_name
 
         # Данные пути для карты
         self._abs_path = np.array([], dtype=np.float32)
@@ -463,7 +466,7 @@ class FilterSlamTracker(FilterAsyncBase):
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
         # Создаем пакетную модель
-        batch_model = SlamCv2dModel(is_batch_mode=True)
+        batch_model = self.model_class(is_batch_mode=True)
         batch_model.set_params(self.get_params())
 
         for f_idx in range(total_frames):

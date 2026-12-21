@@ -15,6 +15,7 @@ from .f_object_detecctor import FilterObjectDetector
 from .f_resize import FilterResize
 from .f_scene_det import FilterSceneDetector
 from .f_slam_tracker import FilterSlamTracker
+from .f_slam_tracker2 import FilterSlamTracker2
 from .f_stabilizer import FilterStabilizer
 from .m_project import VideoProjectModel
 
@@ -39,6 +40,7 @@ class VideoProjectExtModel(VideoProjectModel):
             "Stabilizer": FilterStabilizer,
             # "Camera Tracker 2D": FilterCameraTracker2D,
             "SLAM Tracker": FilterSlamTracker,
+            "SLAM Tracker 2": FilterSlamTracker2,
             "Map Tracker": FilterMapTracker,
             # "Motion Detector": FilterMotionDetector,
         }
