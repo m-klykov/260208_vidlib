@@ -149,8 +149,12 @@ class FilterSlamTracker(FilterAsyncBase):
             font, font_scale, text_color,
             thickness, cv2.LINE_AA)
 
+    def _horizon_angles(self, frame):
+        """(pitch, roll, yaw) в градусах для шкалы горизонта; наследники могут подставить оценённый горизонт."""
+        return self.interactive_model.get_horizon_angles()
+
     def _draw_horizon_cv(self, frame):
-        pitch, roll, yaw = self.interactive_model.get_horizon_angles()
+        pitch, roll, yaw = self._horizon_angles(frame)
         h, w = frame.shape[:2]
         cx, cy = w // 2, h // 2
 

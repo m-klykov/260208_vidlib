@@ -126,6 +126,23 @@ class FilterSlamTracker2(FilterSlamTracker):
             cv2.putText(frame, line, (margin, y), font, scale, (255, 255, 255), thick, cv2.LINE_AA)
             y += base + gap
 
+    def _horizon_angles(self, frame):
+        """
+        Шкала горизонта (исходная отрисовка с градусами) ставится на ОЦЕНЁННЫЙ горизонт: линия проходит через найденный
+        центр расширения потока (FOE) и наклонена на крен тела (curr_roll); подписи - курс (yaw).
+        """
+        model = self.interactive_model
+        foe = model.get_foe()
+        h, w = frame.shape[:2]
+        roll, yaw = float(model.curr_roll), float(model.curr_yaw)
+        if foe is None:
+            return model.curr_pitch, roll, yaw
+        r = np.radians(roll)
+        n = np.array([np.sin(r), np.cos(r)])  # нормаль к горизонту (как у cv2.getRotationMatrix2D)
+        d = float((np.array(foe, dtype=np.float64) - (w / 2.0, h / 2.0)) @ n)  # расстояние от центра кадра до линии
+        px_per_deg = w / self.get_param("fov_h", 111.0)
+        return d / px_per_deg, roll, yaw
+
     def _draw_motion_cv(self, frame):
         model = self.interactive_model
         pts = model.get_points()
@@ -145,9 +162,8 @@ class FilterSlamTracker2(FilterSlamTracker):
             cv2.circle(frame, (x, y), r, color, -1)
 
         foe = model.get_foe()
-        if foe is not None:  # найденный горизонт и центр расширения потока (голубое)
+        if foe is not None:  # центр расширения потока (сам горизонт рисует шкала с градусами, _draw_horizon_cv)
             fx, fy = int(foe[0]), int(foe[1])
-            cv2.line(frame, (0, fy), (w, fy), (255, 255, 0), 1)
             cv2.drawMarker(frame, (fx, fy), (255, 255, 0), cv2.MARKER_CROSS, int(24 * k), 2)
 
         cnt = model.get_class_counts()
@@ -167,7 +183,10 @@ class FilterSlamTracker2(FilterSlamTracker):
             f"move {cnt[CLS_MOVING]} noise {cnt[CLS_NOISE]} unk {cnt[CLS_UNKNOWN]}",
         ]
         if cal['horizon_y'] is not None:
-            lines.append(f"horizon y={cal['horizon_y']:.0f} foe x={cal['foe_x']:.0f} step {cal['g']:.3f}h{flags}")
+            hor = getattr(model, "hor", {})
+            hmode = {"fit": "obs", "freeze": "FREEZE"}.get(hor.get("mode"), "-")
+            lines.append(f"horizon y={cal['horizon_y']:.0f} {hmode} lev {hor.get('lev', 0.0):.1f} | foe x={cal['foe_x']:.0f}"
+                         f" step {cal['g']:.3f}h{flags}")
         self._put_status(frame, lines)
 
     # --- ОТРИСОВКА QPAINTER: радар и вид сбоку по новым 3D-точкам ---

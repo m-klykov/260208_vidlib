@@ -95,9 +95,13 @@ class SlamLongModel(SlamBaseModel):
         self.foe_ema = 0.3
         self.tilt_sign = -1.0  # знак поправки наклона по плоскости земли
         self.tilt_gain = 0.05
+        self.tilt_range = 40.0  # макс. дальность точек для оценки наклона плоскости, ед. h
+        self.hor_zspread_min = 2.2  # мин. разброс дальностей (рычаг) для обновления наклона, ед. h
+        self.hor_sig_max = 0.02  # макс. неопределённость наклона плоскости, иначе горизонт замораживается
         self.step_damp = 0.9
         self.pitch_leak = 1.0 / 60.0  # утечка накопленного pitch за кадр
-        self.roll_leak = 1.0 / 150.0
+        self.roll_leak = 1.0 / 40.0
+        self.roll_prior = 0.03  # сила приора на скорость крена тела (0 - выкл.), в долях суммарного веса
         self.xf = None  # x центра расширения потока (в координатах кадра с компенсированным креном)
         self.fy = None  # y горизонта в стабилизированных координатах
         self.frozen_acc = None
@@ -135,6 +139,7 @@ class SlamLongModel(SlamBaseModel):
             "cluster_dist": {"type": "float", "min": 0.02, "max": 0.3, "default": 0.06},  # радиус кластера, доля ширины
             "slip_k": {"type": "float", "min": 2.0, "max": 10.0, "default": 4.0},  # порог срыва точки, в сигмах
             "blur_frac": {"type": "float", "min": 0.1, "max": 1.0, "default": 0.5},  # кадр смазан: резкость < доли медианы
+            "horizon_pull": {"type": "float", "min": 0.0, "max": 0.02, "default": 0.003},  # пружина горизонта к horizon_y0
             "frozen_px": {"type": "float", "min": 0.2, "max": 5.0, "default": 1.2},  # размах застывшей точки
             "frozen_age": {"type": "int", "min": 10, "max": 200, "default": 30},
             "fb_thr": {"type": "float", "min": 0.2, "max": 3.0, "default": 1.0},  # допуск проверки потока вперёд-назад
@@ -204,6 +209,7 @@ class SlamLongModel(SlamBaseModel):
         self.wconf_pt = None
         self.plane_sol, self.plane_n = None, 0
         self.tilt_active = False
+        self.hor = {"mode": "init", "b": 0.0, "sig": 1.0, "n": 0, "zs": 0.0}
 
     # ------------------------------------------------------------------ основной цикл
 
@@ -341,7 +347,6 @@ class SlamLongModel(SlamBaseModel):
 
         # накопленное вращение в пикселях. pitch (S_y) и roll (rho) - с утечкой (фильтр высоких частот): быстрое
         # дрожание компенсируем, а постоянное смещение оценки сокращается. S_x (yaw) без утечки: поворот - реальное движение.
-        self.rho = self.rho * (1.0 - self.roll_leak) + om
         cr, sr = np.cos(self.rho), np.sin(self.rho)
         dS = np.array([[cr, sr], [-sr, cr]]) @ t  # R(-rho) * t
         self.S = np.array([self.S[0] + dS[0], self.S[1] * (1.0 - self.pitch_leak) + dS[1]])
@@ -352,7 +357,11 @@ class SlamLongModel(SlamBaseModel):
         # поза: ориентация тела в мире (курс без утечки, pitch/roll с утечкой)
         dR = _rodrigues(self.Rm @ omega)
         psi, phi, kap = _euler(self.Rb @ dR)
-        self.Rb = _from_euler(psi, phi * (1.0 - self.pitch_leak), kap * (1.0 - self.roll_leak))
+        kap *= 1.0 - self.roll_leak
+        self.Rb = _from_euler(psi, phi * (1.0 - self.pitch_leak), kap)
+        # roll для стабилизации пикселей и отображения - КРЕН ТЕЛА (kap), а не накопленная компонента ωz в системе
+        # камеры: у наклонённой вниз камеры поворот вокруг вертикали даёт ωz≠0 (горизонт при этом не кренится)
+        self.rho = -kap
         self.Rw_ring[slot] = self.Rb
         self.PSI_ring[slot] = psi
         self.BW_ring[slot] = 0.2 if self.blurred else 1.0
@@ -361,9 +370,8 @@ class SlamLongModel(SlamBaseModel):
         ppd = w / self.get_param("fov_h", 111.0)
         self.curr_yaw -= t[0] / ppd
         self.curr_pitch += t[1] / ppd
-        self.curr_roll -= np.degrees(om)
         self.curr_pitch *= 0.95
-        self.curr_roll *= 0.95
+        self.curr_roll = float(np.degrees(kap))
 
         # запись текущего слота истории
         self.age += 1
@@ -403,26 +411,76 @@ class SlamLongModel(SlamBaseModel):
         self._frozen_cache = None
         self._mover_cache = None
 
+    def _tilt_fit(self, Zf, Hh, sigH, stat):
+        """
+        Наклон плоскости земли b = dH/dZ по ВСЕМ уверенным точкам земли до tilt_range (дальние точки - самые
+        чувствительные к наклону: ошибка eps даёт ошибку высоты eps*Z), вес 1/(sigH^2 + s0^2). Точки выше огибающей
+        (кусты, препятствия) занижаются. Возвращает b, неопределённость sig_b и число точек; при малом размахе Z - None.
+        """
+        self.hor = {"mode": "none", "b": 0.0, "sig": 1.0, "n": 0, "zs": 0.0}
+        with np.errstate(invalid="ignore"):
+            m = stat & np.isfinite(Hh) & (Hh < 1.0) & (Zf > 1.0) & (Zf < self.tilt_range) & (sigH < 0.5)
+        if m.sum() < 15:
+            return
+        Z, H = Zf[m], Hh[m]
+        w0 = 1.0 / (sigH[m] ** 2 + 0.05 ** 2)
+        # старт - по ближним точкам (устойчиво при большой начальной ошибке наклона), затем все точки до tilt_range
+        # с робастными весами: далёкие точки с неправдоподобной высотой (при неверном наклоне) подавляются
+        near = Z < 12.0
+        wr = np.where(near, w0, 0.0)
+        a, b = float(np.percentile(H[near], 30)) if near.sum() >= 5 else float(np.percentile(H, 30)), 0.0
+        for it in range(6):
+            sw = wr.sum()
+            if sw <= 0:
+                return
+            zm = (wr * Z).sum() / sw
+            hm = (wr * H).sum() / sw
+            szz = (wr * (Z - zm) ** 2).sum()
+            if szz < 1e-9:
+                return
+            b = float(np.clip((wr * (Z - zm) * (H - hm)).sum() / szz, -0.2, 0.2))
+            a = hm - b * zm
+            res = H - (a + b * Z)
+            rob = 1.0 / (1.0 + (res / 0.25) ** 2)
+            wr = w0 * rob * np.where(res > 0.15, np.clip((0.15 / np.maximum(res, 1e-9)) ** 2, 0.02, 1.0), 1.0)
+            if it >= 1:
+                pass
+            else:
+                wr = np.where(near | (np.abs(res) < 0.4), wr, 0.0)  # далёкие подключаем, если согласуются с ближней плоскостью
+        sw = wr.sum()
+        zm = (wr * Z).sum() / sw
+        szz = (wr * (Z - zm) ** 2).sum()
+        self.hor = {"mode": "fit", "b": b, "sig": float(1.0 / np.sqrt(max(szz, 1e-12))), "n": int(m.sum()),
+                    "zs": float(np.sqrt(szz / sw))}
+
     def _tilt_update(self, h):
         """
-        Наклон камеры (строка горизонта fy) по плоскости земли: ближние уверенные точки земли должны лежать на H=0.
-        Наклон плоскости b = dH/dZ - ошибка наклона крепления; корректируем fy (медленно, замкнутый контур).
+        Наклон камеры (строка горизонта fy): замкнутый контур по наклону плоскости земли (_tilt_fit). Если оценка
+        ненадёжна (мало точек или малый размах дальностей - нет рычага) - fy замораживается. Всегда действует слабая
+        пружина к заданному horizon_y0 (без наблюдений горизонт не «уезжает»).
         """
         self.tilt_active = False
-        sol = self.plane_sol
-        if sol is None or self.plane_n < 25 or not self.calib_ok or self.fcount < 20:
-            return
-        b = float(sol[1])
-        if abs(b) < 0.002:
-            self.tilt_active = True
+        if self.fcount < 20 or not self.calib_ok:
             return
         f, c = self.f_px, self.img_c
         ex, ey = (self.xf - c[0]) / f, (self.fy - c[1]) / f
         hyp = np.hypot(ex, 1.0)
         phi = np.arctan2(ey, hyp)
-        dphi = np.clip(self.tilt_sign * self.tilt_gain * np.arctan(b), -0.005, 0.005)
-        self.fy = float(np.clip(c[1] + f * np.tan(phi + dphi) * hyp, 0.02 * h, 0.98 * h))
-        self.tilt_active = True
+        hor = self.hor
+        dphi = 0.0
+        lev = 0.0  # «рычаг»: разброс дальностей точек (без дальних точек наклон ненаблюдаем)
+        if hor["mode"] == "fit" and hor["sig"] < self.hor_sig_max and hor["zs"] > self.hor_zspread_min:
+            lev = float(np.clip((hor["zs"] - 2.0) / 5.0, 0.0, 1.0))
+            gain = self.tilt_gain * lev
+            dphi = float(np.clip(self.tilt_sign * gain * np.arctan(hor["b"]), -0.004, 0.004))
+            self.tilt_active = True
+        else:
+            hor["mode"] = "freeze"
+        fy = c[1] + f * np.tan(phi + dphi) * hyp
+        hor["lev"] = lev
+        pull = self.get_param("horizon_pull", 0.003) * (1.0 + 4.0 * (1.0 - lev))  # слабый рычаг - сильнее к заданному
+        fy += pull * (self.get_param("horizon_y0", 0.5) * h - fy)  # слабая пружина к заданному горизонту
+        self.fy = float(np.clip(fy, 0.02 * h, 0.98 * h))
 
     def _stabilize(self, p, c):
         """Исходные пиксели -> (A, Yv): A - x с компенсацией крена, Yv - y с компенсацией крена и pitch (сдвиг S_y)."""
@@ -457,9 +515,13 @@ class SlamLongModel(SlamBaseModel):
         wgt = w0.copy()
         sol = np.zeros(3)
         floor = 0.1 / self.f_px
+        # слабый приор на КРЕН ТЕЛА (ось z тела в системе камеры): роль наземного дрона мал, а его оценка по потоку
+        # шумит и растёт вместе с темпом поворота (крен слабо отделим от yaw/pitch при ошибке FOE)
+        gz = self.Rm.T @ np.array([0.0, 0.0, 1.0])
+        Pz = np.outer(gz, gz)
         for _ in range(4):
             Aw = A * wgt[:, None]
-            M = Aw.T @ A + 1e-8 * wgt.sum() * _I3
+            M = Aw.T @ A + 1e-8 * wgt.sum() * _I3 + self.roll_prior * wgt.sum() * Pz
             try:
                 sol = np.linalg.solve(M, Aw.T @ y)
             except np.linalg.LinAlgError:
@@ -752,6 +814,8 @@ class SlamLongModel(SlamBaseModel):
         mov_p = mov_raw & (self.mov_cnt >= 5)
         stat = good & ~mov_raw
         conf = stat & (sigH < self.get_param("conf_thr", 0.12))
+
+        self._tilt_fit(Zf, Hh, sigH, stat)
 
         # --- дорога / рельеф / препятствие / ориентир
         obst_range = self.get_param("obst_range", 12.0)
