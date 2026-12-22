@@ -4,13 +4,11 @@
     <option name="autoReloadType" value="SELECTIVE" />
   </component>
   <component name="ChangeListManager">
-    <list default="true" id="15755ab8-a5ee-46e6-bc25-792b1a0fedbd" name="Changes" comment="wpoint side view">
-      <change afterPath="$PROJECT_DIR$/CLAUDE.md" afterDir="false" />
-      <change afterPath="$PROJECT_DIR$/vidlab/f_slam_tracker2.py" afterDir="false" />
-      <change afterPath="$PROJECT_DIR$/vidlab/m_slam_long.py" afterDir="false" />
+    <list default="true" id="15755ab8-a5ee-46e6-bc25-792b1a0fedbd" name="Changes" comment="new slam tracker">
       <change beforePath="$PROJECT_DIR$/.idea/workspace.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/workspace.xml" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/vidlab/f_slam_tracker.py" beforeDir="false" afterPath="$PROJECT_DIR$/vidlab/f_slam_tracker.py" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/vidlab/m_project_ext.py" beforeDir="false" afterPath="$PROJECT_DIR$/vidlab/m_project_ext.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/CLAUDE.md" beforeDir="false" afterPath="$PROJECT_DIR$/CLAUDE.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/vidlab/f_slam_tracker2.py" beforeDir="false" afterPath="$PROJECT_DIR$/vidlab/f_slam_tracker2.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/vidlab/m_slam_long.py" beforeDir="false" afterPath="$PROJECT_DIR$/vidlab/m_slam_long.py" afterDir="false" />
     </list>
     <option name="SHOW_DIALOG" value="false" />
     <option name="HIGHLIGHT_CONFLICTS" value="true" />
@@ -104,14 +102,6 @@
       <option name="number" value="Default" />
       <option name="presentableId" value="Default" />
       <updated>1770555790742</updated>
-    </task>
-    <task id="LOCAL-00020" summary="worket crop overley mouse editing">
-      <option name="closed" value="true" />
-      <created>1770683753298</created>
-      <option name="number" value="00020" />
-      <option name="presentableId" value="LOCAL-00020" />
-      <option name="project" value="LOCAL" />
-      <updated>1770683753298</updated>
     </task>
     <task id="LOCAL-00021" summary="timeline with markers and filter data">
       <option name="closed" value="true" />
@@ -497,11 +487,18 @@
       <option name="project" value="LOCAL" />
       <updated>1773973766643</updated>
     </task>
-    <option name="localTasksCounter" value="69" />
+    <task id="LOCAL-00069" summary="new slam tracker">
+      <option name="closed" value="true" />
+      <created>1797816141048</created>
+      <option name="number" value="00069" />
+      <option name="presentableId" value="LOCAL-00069" />
+      <option name="project" value="LOCAL" />
+      <updated>1797816141048</updated>
+    </task>
+    <option name="localTasksCounter" value="70" />
     <servers />
   </component>
   <component name="VcsManagerConfiguration">
-    <MESSAGE value="filter param animation" />
     <MESSAGE value="show and edit traectory" />
     <MESSAGE value="rіght mouse delete points" />
     <MESSAGE value="elipse ai tracking" />
@@ -526,7 +523,8 @@
     <MESSAGE value="age telemerty, age weight for dows djr cam tracking" />
     <MESSAGE value="wpoint triang and view" />
     <MESSAGE value="wpoint side view" />
-    <option name="LAST_COMMIT_MESSAGE" value="wpoint side view" />
+    <MESSAGE value="new slam tracker" />
+    <option name="LAST_COMMIT_MESSAGE" value="new slam tracker" />
   </component>
   <component name="XDebuggerManager">
     <breakpoint-manager>

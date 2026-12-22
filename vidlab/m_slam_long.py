@@ -3,19 +3,25 @@ SlamLongModel - модель SLAM по ДЛИННОЙ истории точек 
 
 Старую модель SlamCv2dModel не трогаем: интерфейс тот же (update / get_points / get_wpoints / ...).
 
-Идея. Камера жёстко закреплена на дроне, высота камеры, fov и наклон неизвестны, одометрия грубая.
-Поэтому всё считаем в единицах высоты камеры (h = 1) и по траекториям точек за длинное окно.
-Для неподвижной точки после компенсации вращения камеры (yaw / pitch / roll):
-  b = y - y_h           - расстояние от горизонта (y_h - строка центра расширения потока FOE)
-  a = x - x_f           - смещение от оси движения
-  1/b линейно по накопленному пути G:  1/b_k = c - k * G_k,   k = 1 / (1 - H/h)  (H - высота над землёй)
-  a/b постоянно (поправка на yaw: rho_k = a_k/b_k - sum(t_j / b_j))
-G (путь в единицах f*h) берётся из точек дороги (нижняя центральная часть кадра): g = 1/b_prev - 1/b_cur.
-Отсюда: H/h = 1 - 1/k, X/h = (a/b)/k, Z/h = f/(k*b).
-Классы точек: дорога / препятствие / застывшая (элементы дрона, экранная графика) / движущаяся.
+Идея. Камера жёстко закреплена на дроне, высота камеры и наклон неизвестны, одометрия грубая.
+Всё считаем в единицах высоты камеры (h = 1) по лучам (пиксель -> луч через fov_h).
+
+1. Вращение за кадр (pitch / yaw / roll, вектор w) - из эпиполярного условия на сфере: перемещение камеры идёт
+   вдоль оси движения e (луч центра расширения потока FOE), поэтому  r1 . (r0 x e) + w . (r1 x (r0 x e)) = 0 -
+   линейно по w. Это корректно и при широком fov, поэтому поворот НЕ прерывает классификацию.
+2. Поза: ориентация (курс без утечки, pitch/roll с утечкой - горизонт не заваливается, но тряска учитывается) и
+   положение камеры (путь по точкам дороги: точка земли = луч / d_y при высоте камеры 1). Мир: Y вниз, земля y=+1.
+3. Каждая точка накапливает информационную матрицу N и вектор s наименьших квадратов пересечения лучей
+   (триангуляция по всей истории с коэффициентом забывания): P = N^-1 s. Чем длиннее история и больше параллакс,
+   тем меньше неопределённость (sigma_H, sigma_depth) - по ней решается, можно ли доверять классу точки.
+4. Высота H = 1 - P_y (над землёй, ед. h), X - вбок от оси движения, Z - вперёд.
+   Дорога/рельеф (ниже горизонта, плавно), препятствие (перепад высоты относительно гладкой поверхности земли
+   вблизи дрона), ориентир (выше луча камера-горизонт: деревья, здания - не препятствие), застывшая (экранная
+   графика, корпус дрона), движущаяся (кластер точек с большой невязкой), шум (одиночные аномальные точки).
 """
 import cv2
 import numpy as np
+from collections import deque
 
 from .m_slam_base import SlamBaseModel
 
@@ -24,6 +30,11 @@ CLS_ROAD = 1
 CLS_OBST = 2
 CLS_FROZEN = 3
 CLS_MOVING = 4
+CLS_LANDMARK = 5
+CLS_NOISE = 6
+ALL_CLASSES = (CLS_UNKNOWN, CLS_ROAD, CLS_OBST, CLS_FROZEN, CLS_MOVING, CLS_LANDMARK, CLS_NOISE)
+
+_I3 = np.eye(3)
 
 
 def _wmedian(x, w):
@@ -32,6 +43,43 @@ def _wmedian(x, w):
     x = x[idx]
     cw = np.cumsum(w[idx])
     return x[min(len(x) - 1, int(np.searchsorted(cw, 0.5 * cw[-1])))]
+
+
+def _skew(v):
+    return np.array([[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]])
+
+
+def _rodrigues(w):
+    th = float(np.linalg.norm(w))
+    K = _skew(w)
+    if th < 1e-9:
+        return _I3 + K
+    K = K / th
+    return _I3 + np.sin(th) * K + (1.0 - np.cos(th)) * (K @ K)
+
+
+def _rot_x(a):
+    c, s = np.cos(a), np.sin(a)
+    return np.array([[1, 0, 0], [0, c, -s], [0, s, c]], np.float64)
+
+
+def _rot_y(a):
+    c, s = np.cos(a), np.sin(a)
+    return np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]], np.float64)
+
+
+def _rot_z(a):
+    c, s = np.cos(a), np.sin(a)
+    return np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]], np.float64)
+
+
+def _euler(R):
+    """R = Ry(psi) Rx(phi) Rz(kappa) -> (psi, phi, kappa)."""
+    return (np.arctan2(R[0, 2], R[2, 2]), -np.arcsin(np.clip(R[1, 2], -1.0, 1.0)), np.arctan2(R[1, 0], R[1, 1]))
+
+
+def _from_euler(psi, phi, kap):
+    return _rot_y(psi) @ _rot_x(phi) @ _rot_z(kap)
 
 
 class SlamLongModel(SlamBaseModel):
@@ -43,17 +91,18 @@ class SlamLongModel(SlamBaseModel):
         self.min_rot_pts = 12  # минимум точек для оценки вращения
         self.foe_window = 20  # окно (кадров) для оценки центра расширения потока
         self.foe_every = 5  # как часто уточнять FOE
-        self.foe_yaw_tol = 6.0  # px: при большем повороте за окно FOE не уточняем
+        self.foe_yaw_tol = 6.0  # px: при большем повороте за окно x центра расширения не уточняем
         self.foe_ema = 0.3
-        self.b_min_frac = 0.02  # |b| меньше этой доли высоты кадра - точка у горизонта, 1/b ненадёжно
+        self.tilt_sign = -1.0  # знак поправки наклона по плоскости земли
+        self.tilt_gain = 0.05
         self.step_damp = 0.9
         self.pitch_leak = 1.0 / 60.0  # утечка накопленного pitch за кадр
         self.roll_leak = 1.0 / 150.0
-        self.lat_mode = 1  # поправка на yaw в боковом тесте: 0 нет, 1 по t_x, 2 по сглаженному t_x
         self.xf = None  # x центра расширения потока (в координатах кадра с компенсированным креном)
         self.fy = None  # y горизонта в стабилизированных координатах
         self.frozen_acc = None
         self.frozen_pts_low = None
+        self.noise_ban = None
         self._prev_small = None
         self.mover_acc = None
         self.img_wh = None
@@ -70,20 +119,39 @@ class SlamLongModel(SlamBaseModel):
             "fov_h": {"type": "float", "min": 30.0, "max": 160.0, "default": 111.0},
             "cam_height": {"type": "float", "min": 0.05, "max": 20.0, "default": 1.0},  # м, только масштаб вывода
             "horizon_y0": {"type": "float", "min": 0.1, "max": 0.9, "default": 0.5},  # начальное положение горизонта
-            "hist_len": {"type": "int", "min": 30, "max": 240, "default": 90},  # длина истории точек, кадров
+            "hist_len": {"type": "int", "min": 30, "max": 240, "default": 90},  # окно истории (невязки), кадров
             "min_hist": {"type": "int", "min": 6, "max": 60, "default": 15},  # минимум кадров истории для оценки
-            "min_approach": {"type": "float", "min": 0.02, "max": 1.0, "default": 0.15},  # минимальная база (сближение)
-            "road_tol": {"type": "float", "min": 0.02, "max": 0.5, "default": 0.12},  # |H|/h для класса «дорога»
-            "obst_h": {"type": "float", "min": 0.05, "max": 2.0, "default": 0.25},  # H/h для класса «препятствие»
+            "min_approach": {"type": "float", "min": 0.02, "max": 3.0, "default": 0.3},  # мин. путь (в h) для «застывших»
+            "sigma_px": {"type": "float", "min": 0.2, "max": 3.0, "default": 0.7},  # шум измерения точки, px
+            "forget": {"type": "float", "min": 0.9, "max": 1.0, "default": 0.99},  # забывание накопленной триангуляции
+            "conf_thr": {"type": "float", "min": 0.02, "max": 1.0, "default": 0.12},  # макс. sigma высоты (в h) для класса
+            "road_tol": {"type": "float", "min": 0.02, "max": 0.5, "default": 0.12},  # |H|/h для класса «дорога» вдали
+            "obst_h": {"type": "float", "min": 0.05, "max": 2.0, "default": 0.25},  # перепад высоты для «препятствия»
+            "obst_range": {"type": "float", "min": 2.0, "max": 80.0, "default": 12.0},  # дальность решения «препятствие», h
+            "ground_cell": {"type": "float", "min": 0.2, "max": 3.0, "default": 0.5},  # ячейка карты земли, h
             "obst_min_pts": {"type": "int", "min": 1, "max": 20, "default": 3},  # точек в ячейке для «крупного» препятствия
             "mover_px": {"type": "float", "min": 0.5, "max": 10.0, "default": 2.0},  # невязка траектории движущейся точки
+            "cluster_min": {"type": "int", "min": 2, "max": 10, "default": 3},  # точек в кластере движущегося объекта
+            "cluster_dist": {"type": "float", "min": 0.02, "max": 0.3, "default": 0.06},  # радиус кластера, доля ширины
+            "slip_k": {"type": "float", "min": 2.0, "max": 10.0, "default": 4.0},  # порог срыва точки, в сигмах
+            "blur_frac": {"type": "float", "min": 0.1, "max": 1.0, "default": 0.5},  # кадр смазан: резкость < доли медианы
             "frozen_px": {"type": "float", "min": 0.2, "max": 5.0, "default": 1.2},  # размах застывшей точки
             "frozen_age": {"type": "int", "min": 10, "max": 200, "default": 30},
             "fb_thr": {"type": "float", "min": 0.2, "max": 3.0, "default": 1.0},  # допуск проверки потока вперёд-назад
-            "turn_gate": {"type": "float", "min": 0.2, "max": 10.0, "default": 1.5},  # px/кадр: быстрее - поворот, классификацию пропускаем
+            "turn_gate": {"type": "float", "min": 0.2, "max": 10.0, "default": 1.5},  # px/кадр: быстрее - пометка TURN (только индикатор)
         }
 
     # ------------------------------------------------------------------ состояние
+
+    def _pt_fields(self):
+        """Покадрово-точечные массивы: (имя, dtype, хвост формы, значение заполнения)."""
+        W = self.W
+        return [("cur", np.float32, (2,), 0.0), ("tid", np.int64, (), 0),
+                ("hist", np.float32, (W, 2), np.nan), ("raw", np.float32, (W, 2), np.nan),
+                ("age", np.int32, (), 0), ("cls", np.int8, (), 0),
+                ("kfit", np.float32, (), np.nan), ("hh", np.float32, (), np.nan),
+                ("mov_cnt", np.int16, (), 0), ("P", np.float64, (3,), np.nan),
+                ("res_ema", np.float32, (), 0.0), ("slips", np.int16, (), 0)]
 
     def reset(self):
         super().reset()
@@ -93,35 +161,49 @@ class SlamLongModel(SlamBaseModel):
         W = int(self.get_param("hist_len", 90))
         self.W = W
         self.fcount = 0
-        self.cur = np.zeros((0, 2), np.float32)  # позиции точек в последнем кадре
-        self.tid = np.zeros(0, np.int64)
-        self.hist = np.full((0, W, 2), np.nan, np.float32)  # (A, Yv) - стабилизированные координаты
-        self.raw = np.full((0, W, 2), np.nan, np.float32)  # исходные пиксели
-        self.age = np.zeros(0, np.int32)
-        self.cls = np.zeros(0, np.int8)
-        self.kfit = np.full(0, np.nan, np.float32)
-        self.hh = np.full(0, np.nan, np.float32)
-        self.mov_cnt = np.zeros(0, np.int16)
-        self.G_ring = np.zeros(W)
+        for name, dt, tail, fill in self._pt_fields():
+            setattr(self, name, np.full((0,) + tail, fill, dt))
         self.TX_ring = np.zeros(W)
         self.SX_ring = np.zeros(W)
         self.SY_ring = np.zeros(W)
+        self.PSI_ring = np.zeros(W)
+        self.BW_ring = np.ones(W)  # вес кадра (смазанный - меньше)
+        self.D_ring = np.zeros(W)
+        self.Rw_ring = np.tile(_I3, (W, 1, 1))
+        self.C_ring = np.zeros((W, 3))
+        self.Rb = _I3.copy()  # ориентация тело -> мир (курс без утечки, pitch/roll с утечкой)
+        self.C = np.zeros(3)  # положение камеры в мире (ед. высоты камеры)
+        self.D = 0.0  # пройденный путь
+        self.Rm = _I3.copy()  # камера -> тело (крепление: наклон и смещение оси движения)
+        self.f_px = 500.0
+        self.img_c = np.array([320.0, 240.0])
         self.foe_locked = False
         self.turning = False
         self.calib_ok = True
         self.S = np.zeros(2)
         self.rho = 0.0
-        self.G = 0.0
         self.next_id = 0
         self.wpts = np.zeros((0, 3))
         self.wbig = np.zeros(0, bool)
         self.wcls = np.zeros(0, np.int8)
+        self.wconf = np.zeros(0)
         self.last_frozen_ids = []
         self.n_frozen_dropped = 0
+        self.n_noise_dropped = 0
         self._frozen_cache = None
         self._mover_cache = None
+        self.mov_clusters = []
         self._last_rot = (np.zeros(2), 0.0)
+        self._last_omega = np.zeros(3)
         self._last_g = 0.0
+        self.life = deque(maxlen=200)  # возраст завершившихся треков
+        self.slip_recent = deque(maxlen=100)
+        self.sharp_hist = deque(maxlen=60)
+        self.blurred = False
+        self.dbg = None
+        self.wconf_pt = None
+        self.plane_sol, self.plane_n = None, 0
+        self.tilt_active = False
 
     # ------------------------------------------------------------------ основной цикл
 
@@ -150,6 +232,7 @@ class SlamLongModel(SlamBaseModel):
                 self.xf = w / 2.0
 
         self._update_frozen_acc(gray)
+        self._update_sharpness(gray)
 
         roi = (int(w * self.get_param("roi_left", 0.0)), int(h * self.get_param("roi_top", 0.0)),
                int(w * self.get_param("roi_right", 1.0)), int(h * self.get_param("roi_bottom", 1.0)))
@@ -157,49 +240,107 @@ class SlamLongModel(SlamBaseModel):
         if self.prev_gray is not None:
             if len(self.cur) > 0:
                 p0 = self.cur.reshape(-1, 1, 2)
-                p1, st, _ = cv2.calcOpticalFlowPyrLK(self.prev_gray, gray, p0, None, **self.lk_params)
+                p1, st, err = cv2.calcOpticalFlowPyrLK(self.prev_gray, gray, p0, None, **self.lk_params)
                 ok = np.zeros(len(self.cur), bool)
+                lk_err = None
                 if p1 is not None:
                     pb, st2, _ = cv2.calcOpticalFlowPyrLK(gray, self.prev_gray, p1, None, **self.lk_params)
                     if pb is not None:
                         fb = np.linalg.norm((pb - p0).reshape(-1, 2), axis=1)
                         ok = (st.ravel() == 1) & (st2.ravel() == 1) & (fb < self.get_param("fb_thr", 1.0))
                     p1 = p1.reshape(-1, 2)
-                self._advance(p1, ok, w, h, roi)
+                    if err is not None:
+                        lk_err = err.ravel()
+                self._advance(p1, ok, w, h, roi, lk_err=lk_err)
             else:
                 self._advance(None, None, w, h, roi)
 
         self._replenish_features(gray, roi)
         self.prev_gray = gray.copy()
 
+    def _update_sharpness(self, gray):
+        """Резкость кадра (дисперсия лапласиана на 1/4 масштабе) относительно скользящей медианы: смаз при движении."""
+        h, w = gray.shape
+        small = cv2.resize(gray, (max(1, w // 4), max(1, h // 4)), interpolation=cv2.INTER_AREA)
+        sh = float(cv2.Laplacian(small, cv2.CV_64F).var())
+        self.blurred = (len(self.sharp_hist) >= 10 and sh < self.get_param("blur_frac", 0.5) * float(np.median(self.sharp_hist)))
+        if not self.blurred:  # смазанные кадры не портят эталон резкости
+            self.sharp_hist.append(sh)
+
+    # ------------------------------------------------------------------ геометрия: лучи, крепление
+
+    def _set_geometry(self, w, h):
+        self.f_px = (w / 2.0) / np.tan(np.radians(self.get_param("fov_h", 111.0)) / 2.0)
+        self.img_c = np.array([w / 2.0, h / 2.0])
+        self.img_wh = (int(w), int(h))
+        if self.xf is not None and self.fy is not None:
+            e0 = np.array([(self.xf - self.img_c[0]) / self.f_px, (self.fy - self.img_c[1]) / self.f_px, 1.0])
+            e0 /= np.linalg.norm(e0)
+            psi0 = np.arctan2(e0[0], e0[2])
+            phi0 = np.arctan2(e0[1], np.hypot(e0[0], e0[2]))
+            self.Rm = _rot_x(phi0) @ _rot_y(-psi0)  # камера -> тело: ось движения станет осью z, земля - плоскостью y=const
+
+    def _rays(self, px):
+        """Пиксели (..., 2) -> единичные лучи камеры (..., 3)."""
+        c, f = self.img_c, self.f_px
+        x = (px[..., 0] - c[0]) / f
+        y = (px[..., 1] - c[1]) / f
+        r = np.stack((x, y, np.ones_like(x)), -1)
+        return r / np.linalg.norm(r, axis=-1, keepdims=True)
+
+    def _foe_ray(self):
+        c = self.img_c
+        fx, fy = self._foe_raw(c)
+        e = np.array([(fx - c[0]) / self.f_px, (fy - c[1]) / self.f_px, 1.0])
+        return e / np.linalg.norm(e)
+
+    def _fwd_dir(self, R):
+        """Горизонтальное направление движения (ось z тела в мире)."""
+        f = R[:, 2].copy()
+        f[1] = 0.0
+        nrm = np.linalg.norm(f)
+        return f / nrm if nrm > 1e-9 else np.array([0.0, 0.0, 1.0])
+
     # ------------------------------------------------------------------ геометрическое ядро (без изображений)
 
-    def _advance(self, p1, ok, w, h, roi):
+    def _advance(self, p1, ok, w, h, roi, lk_err=None):
         """Один шаг по готовым трекам: p1 - новые позиции текущих точек (в порядке self.cur), ok - маска успеха."""
-        c = np.array([w / 2.0, h / 2.0])
+        self._set_geometry(w, h)
+        c = self.img_c
         self.fcount += 1
         slot = self.fcount % self.W
         n = len(self.cur)
         x1, y1, x2, y2 = roi
+        f = self.f_px
 
-        t, om = np.zeros(2), 0.0
+        omega = np.zeros(3)
+        res_px = None
         if n > 0 and p1 is not None:
             inroi = (p1[:, 0] >= x1) & (p1[:, 0] <= x2) & (p1[:, 1] >= y1) & (p1[:, 1] <= y2)
             keep = ok & inroi
-            if keep.sum() >= self.min_rot_pts:
-                t, om = self._estimate_rotation(self.cur[keep].astype(np.float64),
-                                                p1[keep].astype(np.float64), c)
+            # вращение - по точкам, не похожим на движущиеся/шум (иначе когерентный объект тянет оценку)
+            rot_keep = keep & (self.mov_cnt < 2) & ~np.isin(self.cls, (CLS_MOVING, CLS_NOISE))
+            if rot_keep.sum() < self.min_rot_pts:
+                rot_keep = keep
+            if rot_keep.sum() >= self.min_rot_pts:
+                omega = self._estimate_omega(self.cur[rot_keep].astype(np.float64), p1[rot_keep].astype(np.float64))
+            if keep.any():
+                res_px = self._epi_res(self.cur[keep].astype(np.float64), p1[keep].astype(np.float64), omega) * f
             newcur = p1[keep]
+            lk_k = lk_err[keep] if lk_err is not None else None
         else:
             keep = np.zeros(n, bool)
             newcur = np.zeros((0, 2), np.float32)
+            lk_k = None
         self._select(keep)
         self.cur = newcur.astype(np.float32)
+        self._last_omega = omega
+        t = f * np.array([-omega[1], omega[0]])  # эквивалентный сдвиг кадра (px) для стабилизации пикселей
+        om = -omega[2]
         self._last_rot = (t, om)
 
-        # накопленное вращение. pitch (S_y) и roll (rho) - с утечкой (фильтр высоких частот): быстрое дрожание
-        # компенсируем, а постоянное смещение/дрейф оценки (он положительной обратной связью через FOE уводил S_y в сотни px)
-        # в разностях между кадрами сокращается. S_x (yaw) без утечки: поворот - реальное движение.
+        # накопленное вращение в пикселях. pitch (S_y) и roll (rho) - с утечкой (фильтр высоких частот): быстрое
+        # дрожание компенсируем, а постоянное смещение оценки сокращается. S_x (yaw) без утечки: поворот - реальное движение.
         self.rho = self.rho * (1.0 - self.roll_leak) + om
         cr, sr = np.cos(self.rho), np.sin(self.rho)
         dS = np.array([[cr, sr], [-sr, cr]]) @ t  # R(-rho) * t
@@ -208,7 +349,15 @@ class SlamLongModel(SlamBaseModel):
         self.SY_ring[slot] = self.S[1]
         self.TX_ring[slot] = dS[0]
 
-        # углы для отображения (знаки как в старой модели; поворот по yaw/pitch - из сдвига кадра)
+        # поза: ориентация тела в мире (курс без утечки, pitch/roll с утечкой)
+        dR = _rodrigues(self.Rm @ omega)
+        psi, phi, kap = _euler(self.Rb @ dR)
+        self.Rb = _from_euler(psi, phi * (1.0 - self.pitch_leak), kap * (1.0 - self.roll_leak))
+        self.Rw_ring[slot] = self.Rb
+        self.PSI_ring[slot] = psi
+        self.BW_ring[slot] = 0.2 if self.blurred else 1.0
+
+        # углы для отображения (знаки как в старой модели)
         ppd = w / self.get_param("fov_h", 111.0)
         self.curr_yaw -= t[0] / ppd
         self.curr_pitch += t[1] / ppd
@@ -221,36 +370,59 @@ class SlamLongModel(SlamBaseModel):
         if len(self.cur) > 0:
             self.hist[:, slot, :] = self._stabilize(self.cur, c)
             self.raw[:, slot, :] = self.cur
+        self._handle_slips(res_px, lk_k)
 
-        # путь G по точкам дороги
-        g = self._estimate_g(w, h) if len(self.cur) > 0 else 0.0
-        self._last_g = g
-        self.G += g
-        self.G_ring[slot] = self.G
-        f_px = (w / 2.0) / np.tan(np.radians(self.get_param("fov_h", 111.0)) / 2.0)
-        step_m = g * f_px * self.get_param("cam_height", 1.0)
+        # путь: шаг вперёд по точкам дороги, положение камеры
+        prevslot = (self.fcount - 1) % self.W
+        fwd = self._fwd_dir(self.Rw_ring[prevslot] @ _I3 + self.Rb)
+        step = self._estimate_step(fwd) if len(self.cur) > 0 else 0.0
+        self._last_g = step
+        self.D += step
+        self.C = self.C + step * fwd
+        self.C_ring[slot] = self.C
+        self.D_ring[slot] = self.D
+        cam_h = self.get_param("cam_height", 1.0)
+        step_m = step * cam_h
         self.curr_step_m = self.step_damp * self.curr_step_m + (1 - self.step_damp) * step_m * 30.0
-        self.curr_velocity = self.curr_step_m / max(self.get_param("cam_height", 1.0), 1e-6)
+        self.curr_velocity = self.curr_step_m / max(cam_h, 1e-6)
         yaw_rad = np.radians(self.curr_yaw)
         self.curr_x += step_m * np.sin(-yaw_rad)
         self.curr_y += step_m * np.cos(-yaw_rad)
 
         recent = self.TX_ring[(self.fcount - 7 + np.arange(8)) % self.W]
-        self.turning = abs(float(recent.mean())) > self.get_param("turn_gate", 1.5)
+        self.turning = abs(float(recent.mean())) > self.get_param("turn_gate", 1.5)  # только индикатор
 
         if self.fcount >= 15 and self.fcount % self.foe_every == 0:
             self._update_foe(w, h)
 
-        if self.turning:
-            # модель вращения - сдвиг кадра; при быстром повороте (широкий fov) она неточна, не классифицируем
-            self.cls[self.cls != CLS_FROZEN] = CLS_UNKNOWN
-            self.wpts, self.wcls, self.wbig = np.zeros((0, 3)), np.zeros(0, np.int8), np.zeros(0, bool)
-        else:
-            self._classify(w, h)
+        self._classify(w, h)
+        self._tilt_update(h)
         self._drop_frozen(c)
+        self._drop_noise()
         self._update_mover_acc()
         self._frozen_cache = None
         self._mover_cache = None
+
+    def _tilt_update(self, h):
+        """
+        Наклон камеры (строка горизонта fy) по плоскости земли: ближние уверенные точки земли должны лежать на H=0.
+        Наклон плоскости b = dH/dZ - ошибка наклона крепления; корректируем fy (медленно, замкнутый контур).
+        """
+        self.tilt_active = False
+        sol = self.plane_sol
+        if sol is None or self.plane_n < 25 or not self.calib_ok or self.fcount < 20:
+            return
+        b = float(sol[1])
+        if abs(b) < 0.002:
+            self.tilt_active = True
+            return
+        f, c = self.f_px, self.img_c
+        ex, ey = (self.xf - c[0]) / f, (self.fy - c[1]) / f
+        hyp = np.hypot(ex, 1.0)
+        phi = np.arctan2(ey, hyp)
+        dphi = np.clip(self.tilt_sign * self.tilt_gain * np.arctan(b), -0.005, 0.005)
+        self.fy = float(np.clip(c[1] + f * np.tan(phi + dphi) * hyp, 0.02 * h, 0.98 * h))
+        self.tilt_active = True
 
     def _stabilize(self, p, c):
         """Исходные пиксели -> (A, Yv): A - x с компенсацией крена, Yv - y с компенсацией крена и pitch (сдвиг S_y)."""
@@ -264,133 +436,133 @@ class SlamLongModel(SlamBaseModel):
         cr, sr = np.cos(self.rho), np.sin(self.rho)
         return np.array([cr * v[0] - sr * v[1], sr * v[0] + cr * v[1]]) + c
 
-    def _estimate_rotation(self, p0, p1, c):
-        """
-        Сдвиг кадра t=(tx,ty) и поворот om из условия: поток от поступательного движения направлен от FOE,
-        то есть n_i . (delta_i - t - om*perp(p0_i - c)) = 0, n_i - нормаль к лучу из FOE. Робастно (Коши).
-        """
-        zero = (np.zeros(2), 0.0)
-        foe = self._foe_raw(c)
-        r = p0 - foe
-        rn = np.linalg.norm(r, axis=1)
-        m = rn > 15.0
-        if m.sum() < self.min_rot_pts:
-            return zero
-        p0, p1, r, rn = p0[m], p1[m], r[m], rn[m]
-        nrm = np.column_stack((-r[:, 1], r[:, 0])) / rn[:, None]
-        pc = p0 - c
-        perp = np.column_stack((-pc[:, 1], pc[:, 0])) / 300.0  # масштаб столбца крена для обусловленности
-        M = np.column_stack((nrm[:, 0], nrm[:, 1], (nrm * perp).sum(1)))
-        y = (nrm * (p1 - p0)).sum(1)
-        w0 = np.minimum(rn, 150.0) / 150.0
-        w = w0.copy()
-        sol = np.zeros(3)
-        for _ in range(4):
-            Mw = M * w[:, None]
-            A = Mw.T @ M + 1e-6 * w.sum() * np.eye(3)
-            try:
-                sol = np.linalg.solve(A, Mw.T @ y)
-            except np.linalg.LinAlgError:
-                return zero
-            res = y - M @ sol
-            s = max(1.4826 * np.median(np.abs(res)), 0.1)
-            w = w0 / (1.0 + (res / (2.0 * s)) ** 2)
-        return sol[:2], sol[2] / 300.0
+    # ------------------------------------------------------------------ вращение на сфере
 
-    def _estimate_g(self, w, h):
-        """Приращение пути g за кадр (в единицах 1/px: S/(f*h)) по точкам дороги."""
-        prev = (self.fcount - 1) % self.W
-        slot = self.fcount % self.W
-        hp = self.hist[:, prev, :].astype(np.float64)
-        hc = self.hist[:, slot, :].astype(np.float64)
-        b0 = hp[:, 1] - self.fy
-        b1 = hc[:, 1] - self.fy
-        a1 = hc[:, 0] - self.xf
-        lo, hi = 0.04 * h, 0.5 * h
-        with np.errstate(invalid="ignore"):
-            m = (np.isfinite(b0) & np.isfinite(b1) & (b0 > lo) & (b1 > lo) & (b1 < hi)
-                 & (np.abs(a1) < 0.4 * w) & (self.age >= 3))
-        if m.sum() < 8:
-            return 0.0
-        dz = 1.0 / b0[m] - 1.0 / b1[m]
-        wt = (b1[m] / lo) ** 4
-        return max(float(_wmedian(dz, wt)), 0.0)
+    def _estimate_omega(self, p0, p1):
+        """
+        Вектор вращения камеры w=(pitch, yaw, roll) за кадр. Эпиполярное условие: перемещение вдоль e (луч FOE) =>
+        r1 . (r0 x e) + w . (r1 x n) = 0, n = r0 x e. Линейно по w, решаем робастно (Коши).
+        """
+        r0, r1, e = self._rays(p0), self._rays(p1), self._foe_ray()
+        nv = np.cross(r0, e)
+        nn = np.linalg.norm(nv, axis=1)
+        m = nn > 0.04
+        if m.sum() < self.min_rot_pts:
+            return np.zeros(3)
+        n = nv[m] / nn[m, None]
+        rr = r1[m]
+        A = np.cross(rr, n)
+        y = -(rr * n).sum(1)
+        w0 = np.minimum(nn[m] / 0.3, 1.0)
+        wgt = w0.copy()
+        sol = np.zeros(3)
+        floor = 0.1 / self.f_px
+        for _ in range(4):
+            Aw = A * wgt[:, None]
+            M = Aw.T @ A + 1e-8 * wgt.sum() * _I3
+            try:
+                sol = np.linalg.solve(M, Aw.T @ y)
+            except np.linalg.LinAlgError:
+                return np.zeros(3)
+            res = y - A @ sol
+            s = max(1.4826 * np.median(np.abs(res)), floor)
+            wgt = w0 / (1.0 + (res / (2.0 * s)) ** 2)
+        return sol
+
+    def _epi_res(self, p0, p1, omega):
+        """Угловая эпиполярная невязка каждой точки (рад) при вращении omega; у FOE (нет информации) - 0."""
+        r0, r1, e = self._rays(p0), self._rays(p1), self._foe_ray()
+        nv = np.cross(r0, e)
+        nn = np.linalg.norm(nv, axis=1)
+        res = np.abs((r1 * nv).sum(1) + (np.cross(r1, nv) * omega).sum(1)) / np.maximum(nn, 1e-9)
+        return np.where(nn > 0.04, res, 0.0)
+
+    # ------------------------------------------------------------------ срывы трекинга
+
+    def _handle_slips(self, res_px, lk_err):
+        """
+        Срыв/перескок точки (смаз, подмена патча): у ранее «спокойной» точки вдруг большая эпиполярная невязка.
+        История точки сбрасывается (иначе перескок искажает триангуляцию); повторные срывы - точка удаляется.
+        """
+        n = len(self.cur)
+        nslip = 0
+        if res_px is not None and n > 0 and len(res_px) == n:
+            s_px = max(1.4826 * float(np.median(res_px)), 0.3)
+            thr = max(self.get_param("slip_k", 4.0) * s_px, 3.0)
+            jump = (res_px > thr) & (self.res_ema < 0.5 * res_px) & (self.age >= 8)
+            if lk_err is not None and len(lk_err) == n:
+                bad = lk_err > max(4.0 * float(np.median(lk_err)), 12.0)
+                jump |= bad & (res_px > 0.5 * thr) & (self.age >= 8)
+            if self.blurred:
+                jump[:] = False  # на смазанном кадре не трогаем историю, только снижаем вес
+            self.res_ema = (0.9 * self.res_ema + 0.1 * np.minimum(res_px, 20.0)).astype(np.float32)
+            if jump.any():
+                nslip = int(jump.sum())
+                slot = self.fcount % self.W
+                j = np.flatnonzero(jump)
+                keep_h, keep_r = self.hist[j, slot, :].copy(), self.raw[j, slot, :].copy()
+                self.hist[j] = np.nan
+                self.raw[j] = np.nan
+                self.hist[j, slot, :], self.raw[j, slot, :] = keep_h, keep_r
+                self.P[j] = np.nan
+                self.age[j] = 0
+                self.mov_cnt[j] = 0
+                self.res_ema[j] = 0.0
+                self.cls[j] = CLS_UNKNOWN
+                self.slips[j] += 1
+                dead = self.slips >= 3
+                if dead.any():
+                    self._select(~dead)
+        self.slip_recent.append(nslip)
+
+    # ------------------------------------------------------------------ путь
+
+    def _estimate_step(self, fwd):
+        """
+        Шаг вперёд за кадр (ед. h) по точкам земли: точка земли = Q = d / d_y (высота камеры 1), Q по ЛУЧАМ двух кадров
+        (с учётом вращения) -> сдвиг камеры = Q_prev - Q_cur вдоль направления движения. Взвешенная медиана.
+        """
+        prev, slot = (self.fcount - 1) % self.W, self.fcount % self.W
+        rp, rc = self.raw[:, prev, :].astype(np.float64), self.raw[:, slot, :].astype(np.float64)
+        fin = np.isfinite(rp).all(1) & np.isfinite(rc).all(1) & (self.age >= 2)
+        fin &= ~np.isin(self.cls, (CLS_OBST, CLS_MOVING, CLS_FROZEN, CLS_NOISE, CLS_LANDMARK)) & (self.mov_cnt < 2)
+        if fin.sum() < 8:
+            return 0.9 * self._last_g
+        dp = self._rays(rp[fin]) @ (self.Rw_ring[prev] @ self.Rm).T
+        dc = self._rays(rc[fin]) @ (self.Rw_ring[slot] @ self.Rm).T
+        right = np.array([fwd[2], 0.0, -fwd[0]])
+        with np.errstate(divide="ignore", invalid="ignore"):
+            Qp = dp / dp[:, 1:2]
+            Qc = dc / dc[:, 1:2]
+            ok = (dp[:, 1] > 0.12) & (dc[:, 1] > 0.12) & (dc[:, 1] < 0.9)
+            lat, lon = Qc @ right, Qc @ fwd
+            ok &= (np.abs(lat) < 0.8 * np.abs(lon))
+        if ok.sum() < 8:
+            return 0.9 * self._last_g
+        delta = ((Qp - Qc) @ fwd)[ok]
+        wt = (dc[ok, 1] / 0.2) ** 4
+        return max(float(_wmedian(delta, wt)), 0.0)
 
     def _update_foe(self, w, h):
         """
-        Центр расширения потока (FOE) по СЫРЫМ координатам (с компенсацией только крена, без сдвигов S):
-        иначе смещение оценки вращения (которое само зависит от FOE) накапливалось бы и уводило FOE.
-        y (горизонт) - из согласованности дороги, x - из пересечения прямых траекторий при известном y.
+        Ось движения по x (FOE x): пересечение прямых траекторий (сырые координаты) при известной строке горизонта.
+        Строку горизонта (наклон камеры) ведёт замкнутый контур по плоскости земли (_tilt_update): старый поиск по
+        согласованности дороги ломался от крупных движущихся объектов в нижней части кадра.
         """
         L = min(self.foe_window, self.W)
         order = (self.fcount - L + 1 + np.arange(L)) % self.W
         sx = self.SX_ring[order]
-        y_now = self._foe_y_search(w, h)
-        if y_now is None:
+        if abs(sx[-1] - sx[0]) > self.foe_yaw_tol:  # при повороте линии траекторий искривлены - x не уточняем
+            self.foe_dbg = "turn"
             return
-        x_now = None
-        if abs(sx[-1] - sx[0]) <= self.foe_yaw_tol:  # при повороте линии траекторий искривлены - x не уточняем
-            x_now = self._foe_x_lines(w, h, y_now, order)
-        self.foe_dbg = f"ok y={y_now:.0f} x={'-' if x_now is None else int(x_now)}"
-        fy_u = y_now - self.S[1]  # в стабилизированной системе
+        x_now = self._foe_x_lines(w, h, self.fy + self.S[1], order)
+        self.foe_dbg = f"x={'-' if x_now is None else int(x_now)}"
+        if x_now is None:
+            return
         if not self.foe_locked:
-            self.xf = self.xf if x_now is None else x_now
-            self.fy, self.foe_locked = fy_u, True
+            self.xf, self.foe_locked = x_now, True
         else:
-            a = self.foe_ema * 0.4  # горизонт - свойство крепления камеры, меняется медленно
-            self.fy = (1 - a) * self.fy + a * fy_u
-            if x_now is not None:
-                self.xf = (1 - 0.1) * self.xf + 0.1 * x_now
-
-    def _foe_y_search(self, w, h):
-        """
-        Горизонт y_h (строка FOE в текущем кадре) по точкам нижней части кадра (дорога).
-        Для дороги сближение 1/b0 - 1/b1 за лаг одинаково у всех точек, если y_h выбран верно;
-        общий сдвиг кадра по pitch s за лаг подбираем вместе (в сетке).
-        """
-        L = min(10, self.W - 1)
-        if self.fcount < L + 5 or len(self.cur) < 25:
-            return None
-        prior = self.get_param("horizon_y0", 0.5) * h  # положение горизонта, заданное пользователем
-        sl0, sl1 = (self.fcount - L) % self.W, self.fcount % self.W
-        h0 = self.hist[:, sl0, :].astype(np.float64)
-        h1 = self.hist[:, sl1, :].astype(np.float64)
-        y0 = h0[:, 1] + self.SY_ring[sl0]
-        y1 = h1[:, 1] + self.SY_ring[sl1]
-        with np.errstate(invalid="ignore"):
-            m = (np.isfinite(y0) & np.isfinite(y1) & (y0 > max(0.62 * h, prior + 0.14 * h)) & (y1 > y0)
-                 & (np.abs(h1[:, 0] - self.xf) < 0.4 * w))
-        if m.sum() < 25:
-            self.foe_dbg = "few_road"
-            return None
-        y0, y1 = y0[m], y1[m]
-
-        def cost(yh, sh):
-            b0 = y0[None, None, :] - yh[:, None, None]
-            b1 = y1[None, None, :] - sh[None, :, None] - yh[:, None, None]
-            bad = (b0 < 15) | (b1 < 15)
-            b0 = np.where(bad, 1.0, b0)
-            b1 = np.where(bad, 1.0, b1)
-            d = 1.0 / b0 - 1.0 / b1
-            d = np.where(bad, np.nan, d)
-            med = np.nanmedian(d, axis=2, keepdims=True)
-            r = (d - med) * b1 ** 2
-            c = np.nanmean(np.minimum(r ** 2, 9.0), axis=2)
-            return np.where(np.isfinite(c), c, 9.0), med[..., 0] * np.mean(b1) ** 2
-
-        yh = np.arange(max(prior - 0.12 * h, 0.02 * h), prior + 0.12 * h, 3.0)
-        sh = np.arange(-24.0, 24.1, 2.0)
-        c, sig = cost(yh, sh)
-        iy, isx = np.unravel_index(np.argmin(c), c.shape)
-        cmin = c[iy, isx]
-        if sig[iy, isx] < 1.5 or cmin * 1.8 > float(np.mean(c)):
-            self.foe_dbg = f"weak(sig={sig[iy, isx]:.1f},c={cmin:.2f}/{np.mean(c):.2f})"
-            return None
-        yh2 = np.arange(yh[iy] - 6, yh[iy] + 6.1, 1.0)
-        sh2 = np.arange(sh[isx] - 3, sh[isx] + 3.1, 0.5)
-        c2, _ = cost(yh2, sh2)
-        iy2, is2 = np.unravel_index(np.argmin(c2), c2.shape)
-        return float(yh2[iy2] + sh2[is2])  # горизонт в текущем кадре (в кадре n-L был yh2, затем сдвиг s)
+            self.xf = 0.9 * self.xf + 0.1 * x_now
 
     def _foe_x_lines(self, w, h, y_foe, order):
         """x центра расширения: пересечение прямых траекторий (сырые координаты) при известном y."""
@@ -431,153 +603,224 @@ class SlamLongModel(SlamBaseModel):
             wt = w0 / (1.0 + (dist / 3.0) ** 2)
         return float(f_x) if -w < f_x < 2 * w else None
 
+
     # ------------------------------------------------------------------ классификация
+
+    @staticmethod
+    def _components(adj):
+        """Связные компоненты по матрице смежности (n небольшое) -> список массивов индексов."""
+        n = len(adj)
+        seen = np.zeros(n, bool)
+        comps = []
+        for s in range(n):
+            if seen[s]:
+                continue
+            stack, comp = [s], []
+            seen[s] = True
+            while stack:
+                a = stack.pop()
+                comp.append(a)
+                for b in np.flatnonzero(adj[a] & ~seen):
+                    seen[b] = True
+                    stack.append(b)
+            comps.append(np.array(comp))
+        return comps
+
+    @staticmethod
+    def _rng(vals, fin):
+        """Размах значений ring-буфера по конечным наблюдениям каждой точки."""
+        hi = np.where(fin, vals[None, :], -np.inf).max(1)
+        lo = np.where(fin, vals[None, :], np.inf).min(1)
+        return np.where(np.isfinite(hi - lo), hi - lo, 0.0)
+
+    @staticmethod
+    def _rng_xy(vals, fin):
+        """Размах координаты по конечным наблюдениям каждой точки (vals [n, W])."""
+        hi = np.where(fin, vals, -np.inf).max(1)
+        lo = np.where(fin, vals, np.inf).min(1)
+        return np.where(np.isfinite(hi - lo), hi - lo, np.inf)
+
+    def _empty_outputs(self):
+        self.wpts = np.zeros((0, 3))
+        self.wbig = np.zeros(0, bool)
+        self.wcls = np.zeros(0, np.int8)
+        self.wconf = np.zeros(0)
+
+    def _find_obstacles(self, X, Z, H):
+        """
+        Препятствие = перепад высоты относительно гладкой поверхности земли. Поверхность: общая плоскость (нижняя
+        огибающая) + локальная высота земли по ячейкам карты вида сверху (нижний квартиль, медиана соседей).
+        Плавный склон входит в поверхность и препятствием не считается.
+        """
+        obst_h = self.get_param("obst_h", 0.25)
+        cell = self.get_param("ground_cell", 0.5)
+        A = np.column_stack((np.ones_like(H), Z, X))
+        sol = np.array([np.percentile(H, 30), 0.0, 0.0])
+        sel = H < sol[0] + 0.2
+        for _ in range(4):
+            if sel.sum() < 6:
+                break
+            sol = np.linalg.lstsq(A[sel], H[sel], rcond=None)[0]
+            sel = (H - A @ sol) < 0.15
+        plane = A @ sol
+        ij = np.floor(np.column_stack((X, Z)) / cell).astype(np.int64)
+        uq, inv = np.unique(ij, axis=0, return_inverse=True)
+        inv = inv.ravel()
+        k = len(uq)
+        low = np.array([np.percentile(H[inv == c], 25) for c in range(k)])
+        plane_c = np.array([plane[inv == c].mean() for c in range(k)])
+        lookup = {(int(a), int(b)): c for c, (a, b) in enumerate(uq)}
+        ref = np.empty(k)
+        for c, (a, b) in enumerate(uq):
+            nb = [low[lookup[(int(a) + da, int(b) + db)]] for da in range(-2, 3) for db in range(-2, 3)
+                  if (int(a) + da, int(b) + db) in lookup]
+            ref[c] = min(low[c], float(np.median(nb)))
+        ref = np.clip(ref, plane_c - 0.3, plane_c + 0.5 * obst_h)
+        return (H - ref[inv]) > obst_h, sol
 
     def _classify(self, w, h):
         n = len(self.cur)
+        self.mov_clusters = []
         if n == 0:
-            self.wpts = np.zeros((0, 3))
-            self.wbig = np.zeros(0, bool)
-            self.wcls = np.zeros(0, np.int8)
+            self._empty_outputs()
+            self.dbg = None
             return
         W = self.W
-        order = (self.fcount - W + 1 + np.arange(W)) % W
-        Hs = self.hist[:, order, :].astype(np.float64)
-        Rw = self.raw[:, order, :].astype(np.float64)
-        Gv = self.G_ring[order]
-        TX = self.TX_ring[order]
-        A, Y = Hs[..., 0], Hs[..., 1]
-        fin = np.isfinite(A) & np.isfinite(Y)
-        b = Y - self.fy
-        bmin = self.b_min_frac * h
-        with np.errstate(invalid="ignore"):
-            okb = fin & (np.abs(b) > bmin)
-        nvalid = okb.sum(1)
-        bb = np.where(okb, b, 1.0)
-
-        Gb = np.broadcast_to(Gv - Gv[-1], A.shape)
-        gmax = np.where(fin, Gb, -np.inf).max(1)
-        gmin = np.where(fin, Gb, np.inf).min(1)
-        dG = np.where(np.isfinite(gmax - gmin), gmax - gmin, 0.0)
-        min_dG = self.get_param("min_approach", 0.15) / (0.25 * h)
-
-        # 1/b = icpt + slope * G, веса b^4 (шум пикселя -> шум 1/b ~ 1/b^2)
-        z = np.where(okb, 1.0 / bb, 0.0)
-        wt = np.where(okb, (bb / (0.25 * h)) ** 4, 0.0)
-        Sw = wt.sum(1)
-        Swg, Swz = (wt * Gb).sum(1), (wt * z).sum(1)
-        Swgg, Swgz = (wt * Gb * Gb).sum(1), (wt * Gb * z).sum(1)
-        den = Sw * Swgg - Swg ** 2
-        with np.errstate(divide="ignore", invalid="ignore"):
-            slope = (Sw * Swgz - Swg * Swz) / den
-            icpt = (Swz - slope * Swg) / Sw
-            resid = z - (icpt[:, None] + slope[:, None] * Gb)
-            rb = np.sqrt(np.where(okb, (resid * bb ** 2) ** 2, 0.0).sum(1) / np.maximum(nvalid, 1))
-            k = -slope
-            # боковое постоянство a/b с поправкой на yaw
-            a = A - self.xf
-            rho = np.where(okb, a / bb, 0.0)
-            both = okb[:, 1:] & okb[:, :-1]
-            if self.lat_mode == 0:
-                TXu = np.zeros_like(TX)
-            elif self.lat_mode == 2:
-                TXu = np.convolve(np.pad(TX, (4, 4), mode="edge"), np.ones(9) / 9.0, mode="valid")
-            else:
-                TXu = TX
-            term = np.where(both, TXu[None, 1:] / bb[:, :-1], 0.0)
-            C = np.concatenate([np.zeros((n, 1)), np.cumsum(term, axis=1)], axis=1)
-            wb = np.where(okb, bb ** 2, 0.0)
-            wsum = np.maximum(wb.sum(1), 1e-9)
-            inv = np.where(okb, 1.0 / bb, 0.0)
-            minv = (wb * inv).sum(1) / wsum
-            ub = np.where(okb, (inv - minv[:, None]) * bb, 0.0)  # d(невязка)/d(x_f), px на 1 px сдвига x_f
-
-            def lat_resid(Cc):
-                rt = rho - Cc
-                mrt = (wb * rt).sum(1) / wsum
-                # горизонтальное смещение (rt-mrt)*b -> расстояние до луча из FOE (делим на sqrt(1+rho^2)):
-                # иначе точки сбоку и у горизонта раздувают невязку шумом в b
-                return np.where(okb, (rt - mrt[:, None]) * bb / np.sqrt(1.0 + mrt[:, None] ** 2), 0.0)
-
-            # a/b постоянно только при точном x_f. Невязка линейна по сдвигу x_f, поэтому x_f уточняем по ВСЕМ трекам
-            # длинной истории. Без поправки на yaw (смещение оценки t_x неотличимо от ошибки x_f) и только при малом yaw.
-            sxr = self.SX_ring[order]
-            if np.ptp(sxr) < 12.0 and self.fcount >= self.W:
-                e0 = lat_resid(np.zeros_like(C))
-                ra0 = np.sqrt((e0 ** 2).sum(1) / np.maximum(nvalid, 1))
-                sel = (nvalid >= self.get_param("min_hist", 15)) & np.isfinite(ra0)
-                if sel.sum() >= 15:
-                    wq = 1.0 / (1.0 + (ra0[sel] / (2.0 * max(np.median(ra0[sel]), 0.3))) ** 2)
-                    dxf = float((wq * (e0[sel] * ub[sel]).sum(1)).sum()
-                                / max((wq * (ub[sel] ** 2).sum(1)).sum(), 1e-9))
-                    self.xf += 0.1 * float(np.clip(dxf, -25.0, 25.0))
-                    rho = np.where(okb, (A - self.xf) / bb, 0.0)
-            e = lat_resid(C)
-            ra = np.sqrt((e ** 2).sum(1) / np.maximum(nvalid, 1))
-
+        f = self.f_px
+        sig = self.get_param("sigma_px", 0.7) / f
         min_hist = self.get_param("min_hist", 15)
-        good = ((nvalid >= min_hist) & np.isfinite(slope) & np.isfinite(k) & (dG >= min_dG)
-                & (den > 1e-9 * Sw * np.maximum(Swgg, 1e-30)))
-        err = np.maximum(rb, ra)
-        self.dbg = {"rb": rb, "ra": ra, "k": k, "good": good, "dG": dG, "nvalid": nvalid}
+
+        # --- положение точек: пересечение лучей по окну истории (с текущим креплением Rm), веса 1/расстояние^2
+        order = (self.fcount - W + 1 + np.arange(W)) % W
+        raw = self.raw[:, order, :].astype(np.float64)
+        fin = np.isfinite(raw).all(-1)
+        rr = self._rays(np.where(fin[..., None], raw, 0.0))
+        d = np.einsum("wij,nwj->nwi", self.Rw_ring[order] @ self.Rm, rr)
+        Cw = self.C_ring[order]
+        Cn = self.C
+        lam_w = self.get_param("forget", 0.99) ** (W - 1 - np.arange(W)) * self.BW_ring[order]
+        rel = Cw - Cn
+        dr = np.einsum("nwi,wi->nw", d, rel)
+        with np.errstate(all="ignore"):
+            rho = np.clip(np.where(d[..., 1] > 0.05, 1.0 / np.maximum(d[..., 1], 0.05), 30.0), 1.0, 150.0)
+            P = np.full((n, 3), np.nan)
+            Ninv = np.full((n, 3, 3), np.nan)
+            for _ in range(2):
+                wt = np.where(fin, lam_w[None] / rho ** 2, 0.0)
+                N = wt.sum(1)[:, None, None] * _I3[None] - np.einsum("nw,nwi,nwj->nij", wt, d, d)
+                sv = wt @ rel - np.einsum("nw,nwi->ni", wt * dr, d)
+                try:
+                    Ninv = np.linalg.inv(N + 1e-10 * _I3)
+                except np.linalg.LinAlgError:
+                    break
+                P = np.einsum("nij,nj->ni", Ninv, sv) + Cn
+                rho_new = np.linalg.norm(P[:, None, :] - Cw[None], axis=2)
+                rho = np.clip(np.where(np.isfinite(rho_new), rho_new, rho), 1.0, 150.0)
+        have = ((fin.sum(1) >= 3) & np.isfinite(P).all(1) & (Ninv[:, 0, 0] > 0) & (Ninv[:, 1, 1] > 0)
+                & (Ninv[:, 2, 2] > 0))
+        self.P = np.where(have[:, None], P, np.nan)
+        fwd = self._fwd_dir(self.Rb)
+        right = np.array([fwd[2], 0.0, -fwd[0]])
+        v = np.where(have[:, None], P - Cn, 0.0)
+        Zf, Xr = v @ fwd, v @ right
+        Hh = np.where(have, 1.0 - P[:, 1], np.nan)  # высота над землёй (ед. h); камера на высоте 1
+        with np.errstate(invalid="ignore"):
+            sigH = np.where(have, sig * np.sqrt(np.maximum(Ninv[:, 1, 1], 0.0)), np.inf)
+
+        # --- невязки по окну истории (угловые -> px)
+        vv = np.where(have[:, None, None], P[:, None, :] - Cw[None], 0.0)
+        vn = np.linalg.norm(vv, axis=2)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            ang = np.arctan2(np.linalg.norm(np.cross(d, vv), axis=2), (d * vv).sum(2))  # угол луч - направление на P
+        okw = fin & have[:, None]
+        nvalid = okw.sum(1)
+        rms = np.sqrt(np.where(okw, (np.minimum(ang, 0.3) * f) ** 2, 0.0).sum(1) / np.maximum(nvalid, 1))
+
+        cand = have & (nvalid >= min_hist) & np.isfinite(rms)  # есть достаточная история и решение
+        good = cand & (Zf > 0.3)
         # порог «движущейся» адаптивный: не меньше mover_px и не меньше 3 медианных невязок популяции
-        # (на сжатом видео шум трекинга выше, чем на синтетике)
-        med_err = float(np.median(err[good])) if good.any() else 0.0
-        mov_raw = good & (err > max(self.get_param("mover_px", 2.0), 3.0 * med_err))
-        # если модель «дорога + горизонт» не подходит почти ко всем трекам - калибровка не сошлась (а не «все движутся»)
-        self.calib_ok = not (good.sum() >= 20 and mov_raw.sum() > 0.4 * good.sum())
+        med_err = float(np.median(rms[good])) if good.any() else 0.0
+        mov_raw = cand & (rms > max(self.get_param("mover_px", 2.0), 3.0 * med_err))
+        # если модель «статичная сцена + горизонт» не подходит почти ко всем трекам - калибровка не сошлась
+        self.calib_ok = not (cand.sum() >= 20 and mov_raw.sum() > 0.4 * cand.sum())
         if not self.calib_ok:
             good = np.zeros_like(good)
             mov_raw = np.zeros_like(mov_raw)
-        # «движущаяся» только если нарушение держится несколько кадров подряд (иначе мерцание классов)
-        self.mov_cnt = np.where(mov_raw, np.minimum(self.mov_cnt + 1, 20), np.maximum(self.mov_cnt - 2, 0)).astype(np.int16)
-        mov = mov_raw & (self.mov_cnt >= 5)
-        stat = good & ~mov_raw & (np.abs(k) > 0.05)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            Hh = np.clip(1.0 - 1.0 / k, -20.0, 20.0)
-        road = stat & (np.abs(Hh) < self.get_param("road_tol", 0.12)) & (k > 0)
-        obst = stat & (Hh >= self.get_param("obst_h", 0.25))
+        if not self.blurred:  # на смазанном кадре гистерезис не меняем
+            self.mov_cnt = np.where(mov_raw, np.minimum(self.mov_cnt + 1, 20),
+                                    np.maximum(self.mov_cnt - 2, 0)).astype(np.int16)
+        mov_p = mov_raw & (self.mov_cnt >= 5)
+        stat = good & ~mov_raw
+        conf = stat & (sigH < self.get_param("conf_thr", 0.12))
 
-        # застывшие: почти не двигаются в кадре, хотя дрон едет, и далеко от FOE
+        # --- дорога / рельеф / препятствие / ориентир
+        obst_range = self.get_param("obst_range", 12.0)
+        landmark = conf & (Hh >= 1.0)  # выше луча камера-горизонт: деревья, здания - не препятствия
+        below = conf & (Hh < 1.0)
+        near = below & (Zf > 0) & (Zf <= obst_range) & (np.abs(Xr) <= obst_range)
+        obst = np.zeros(n, bool)
+        self.plane_sol, self.plane_n = None, int(near.sum())
+        if near.sum() >= 6:
+            om, self.plane_sol = self._find_obstacles(Xr[near], Zf[near], Hh[near])
+            obst[np.flatnonzero(near)] = om
+        road = below & ~obst & ((Zf <= obst_range) | (np.abs(Hh) < self.get_param("road_tol", 0.12)))
+
+        # --- движущиеся: кластеры аномальных точек; одиночные аномальные точки - шум (снег, мусор, капли)
+        moving = np.zeros(n, bool)
+        noise = np.zeros(n, bool)
+        mi = np.flatnonzero(mov_p)
+        if len(mi) > 0:
+            pos = self.cur[mi].astype(np.float64)
+            dist = np.linalg.norm(pos[:, None, :] - pos[None, :, :], axis=2)
+            for comp in self._components(dist < self.get_param("cluster_dist", 0.06) * w):
+                if len(comp) >= self.get_param("cluster_min", 3):
+                    moving[mi[comp]] = True
+                    self.mov_clusters.append(pos[comp])
+                else:
+                    noise[mi[comp]] = True
+
+        # --- застывшие: почти не двигаются в кадре, хотя дрон едет/поворачивает, и далеко от FOE
         with np.errstate(invalid="ignore"):
-            rng = np.maximum(np.nanmax(Rw[..., 0], axis=1) - np.nanmin(Rw[..., 0], axis=1),
-                             np.nanmax(Rw[..., 1], axis=1) - np.nanmin(Rw[..., 1], axis=1))
-        c = np.array([w / 2.0, h / 2.0])
+            rng = np.maximum(self._rng_xy(raw[..., 0], fin), self._rng_xy(raw[..., 1], fin))
+        rng = np.where(np.isfinite(rng), rng, np.inf)
+        dD = self._rng(self.D_ring[order], fin)
+        dPsi = self._rng(self.PSI_ring[order], fin)
+        c = self.img_c
         rn = np.linalg.norm(self.cur - self._foe_raw(c), axis=1)
         frozen = ((fin.sum(1) >= self.get_param("frozen_age", 30)) & (rng < self.get_param("frozen_px", 1.2))
-                  & (dG >= min_dG) & (rn > 0.15 * w))
+                  & ((dD >= self.get_param("min_approach", 0.3)) | (dPsi >= 0.03)) & (rn > 0.15 * w))
 
         cls = np.zeros(n, np.int8)
         cls[road] = CLS_ROAD
+        cls[landmark] = CLS_LANDMARK
         cls[obst] = CLS_OBST
-        cls[mov] = CLS_MOVING
+        cls[moving] = CLS_MOVING
+        cls[noise] = CLS_NOISE
         cls[frozen] = CLS_FROZEN
         self.cls = cls
-        self.kfit = np.where(good, k, np.nan).astype(np.float32)
+        self.kfit = np.full(n, np.nan, np.float32)
         self.hh = np.where(stat, Hh, np.nan).astype(np.float32)
+        with np.errstate(invalid="ignore"):
+            wc = np.where(conf, np.clip(1.0 - sigH / self.get_param("conf_thr", 0.12), 0.0, 1.0), np.nan)
+        self.wconf_pt = wc
+        self.dbg = {"err": rms, "good": good, "sigH": sigH, "H": Hh, "Z": Zf, "X": Xr, "nvalid": nvalid, "conf": conf}
 
-        # 3D-облако (X, H, Z) в метрах (единицы h * cam_height) для дороги и препятствий
-        use = (road | obst) & okb[:, -1]
-        f_px = (w / 2.0) / np.tan(np.radians(self.get_param("fov_h", 111.0)) / 2.0)
+        # --- 3D-облако (X, H, Z) в метрах (единицы h * cam_height) для дороги, препятствий и ориентиров
+        use = (road | obst | landmark)
         sc = self.get_param("cam_height", 1.0)
-        if use.any():
-            bc, ac, kc = b[use, -1], A[use, -1] - self.xf, k[use]
-            X = ac / (bc * kc)
-            Z = f_px / (kc * bc)
-            Hm = Hh[use]
-            keep = (Z > 0) & (Z < 500)
-            pts = np.column_stack((X, Hm, Z))[keep] * sc
-            cl = cls[use][keep]
-        else:
-            pts, cl = np.zeros((0, 3)), np.zeros(0, np.int8)
+        pts = np.column_stack((Xr[use], Hh[use], Zf[use]))
+        cl = cls[use]
+        cf = wc[use]
+        keep = (pts[:, 2] > 0) & (pts[:, 2] < 500) if len(pts) else np.zeros(0, bool)
+        pts, cl, cf = pts[keep] * sc, cl[keep], cf[keep]
         big = np.zeros(len(pts), bool)
         ob = cl == CLS_OBST
         if ob.any():
-            cell = 0.5 * sc
+            cell = self.get_param("ground_cell", 0.5) * sc
             ij = np.floor(pts[ob][:, [0, 2]] / cell).astype(np.int64)
             _, inv, cnt = np.unique(ij, axis=0, return_inverse=True, return_counts=True)
             big[np.flatnonzero(ob)] = cnt[inv.ravel()] >= self.get_param("obst_min_pts", 3)
-        self.wpts, self.wcls, self.wbig = pts, cl, big
+        self.wpts, self.wcls, self.wbig, self.wconf = pts, cl, big, cf
 
     def _drop_frozen(self, c):
         """Застывшие точки: запоминаем место в маске посева и убираем из трекинга."""
@@ -589,18 +832,30 @@ class SlamLongModel(SlamBaseModel):
         if self.frozen_pts_low is not None:
             for x, y in self.cur[fr]:
                 cv2.circle(self.frozen_pts_low, (int(x / 4), int(y / 4)), 3, 255, -1)
-        self._select(~fr)
-        self.cur = self.cur[~fr]
+        self._select(~fr, record=False)
 
-    def _select(self, keep):
-        self.tid = self.tid[keep]
-        self.hist = self.hist[keep]
-        self.raw = self.raw[keep]
-        self.age = self.age[keep]
-        self.cls = self.cls[keep]
-        self.kfit = self.kfit[keep]
-        self.hh = self.hh[keep]
-        self.mov_cnt = self.mov_cnt[keep]
+    def _drop_noise(self):
+        """Одиночные аномальные точки: убираем из трекинга и ненадолго запрещаем пересев на том же месте."""
+        nz = self.cls == CLS_NOISE
+        if not nz.any():
+            return
+        self.n_noise_dropped += int(nz.sum())
+        if self.noise_ban is not None:
+            for x, y in self.cur[nz]:
+                cv2.circle(self.noise_ban, (int(x / 4), int(y / 4)), 4, 40, -1)
+        self._select(~nz, record=False)
+
+    def _select(self, keep, record=True):
+        keep = np.asarray(keep, bool)
+        if record and (~keep).any():
+            self.life.extend(self.age[~keep].tolist())
+        n_old = len(keep)
+        for name, _, _, _ in self._pt_fields():
+            setattr(self, name, getattr(self, name)[keep])
+        if self.dbg is not None:
+            self.dbg = {k: (v[keep] if len(v) == n_old else v) for k, v in self.dbg.items()}
+        if getattr(self, "wconf_pt", None) is not None and len(self.wconf_pt) == n_old:
+            self.wconf_pt = self.wconf_pt[keep]
 
     # ------------------------------------------------------------------ добавление точек
 
@@ -609,24 +864,24 @@ class SlamLongModel(SlamBaseModel):
         m = len(xy)
         if m == 0:
             return
+        self._set_geometry(2.0 * c[0], 2.0 * c[1])
         W = self.W
         slot = self.fcount % W
         if ids is None:
             ids = np.arange(self.next_id, self.next_id + m, dtype=np.int64)
         self.next_id = max(self.next_id, int(np.max(ids)) + 1)
-        hist = np.full((m, W, 2), np.nan, np.float32)
-        raw = np.full((m, W, 2), np.nan, np.float32)
-        hist[:, slot, :] = self._stabilize(xy, c)
-        raw[:, slot, :] = xy
-        self.cur = np.vstack([self.cur, np.asarray(xy, np.float32)])
-        self.tid = np.concatenate([self.tid, np.asarray(ids, np.int64)])
-        self.hist = np.concatenate([self.hist, hist])
-        self.raw = np.concatenate([self.raw, raw])
-        self.age = np.concatenate([self.age, np.zeros(m, np.int32)])
-        self.cls = np.concatenate([self.cls, np.zeros(m, np.int8)])
-        self.kfit = np.concatenate([self.kfit, np.full(m, np.nan, np.float32)])
-        self.hh = np.concatenate([self.hh, np.full(m, np.nan, np.float32)])
-        self.mov_cnt = np.concatenate([self.mov_cnt, np.zeros(m, np.int16)])
+        xy = np.asarray(xy, np.float32)
+        for name, dt, tail, fill in self._pt_fields():
+            new = np.full((m,) + tail, fill, dt)
+            if name == "cur":
+                new = xy.copy()
+            elif name == "tid":
+                new = np.asarray(ids, np.int64)
+            elif name == "hist":
+                new[:, slot, :] = self._stabilize(xy, c)
+            elif name == "raw":
+                new[:, slot, :] = xy
+            setattr(self, name, np.concatenate([getattr(self, name), new]))
 
     def _replenish_features(self, gray, roi_coords):
         x1, y1, x2, y2 = roi_coords
@@ -636,6 +891,9 @@ class SlamLongModel(SlamBaseModel):
         c = np.array([w / 2.0, h / 2.0])
 
         excl = self.get_frozen_mask()  # где нельзя сеять точки
+        ban = None
+        if self.noise_ban is not None and (self.noise_ban > 0).any():
+            ban = cv2.resize((self.noise_ban > 0).astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST)
         zone_w = (x2 - x1) // 3
         zones = [(x1, x1 + zone_w), (x1 + zone_w, x1 + 2 * zone_w), (x1 + 2 * zone_w, x2)]
         target = max_total // 3
@@ -654,6 +912,8 @@ class SlamLongModel(SlamBaseModel):
             mask[y1:y2, zx1:zx2] = 255
             if excl is not None:
                 mask[excl > 0] = 0
+            if ban is not None:
+                mask[ban > 0] = 0
             feats = cv2.goodFeaturesToTrack(gray, maxCorners=needed, qualityLevel=0.01,
                                             minDistance=min_dist, mask=mask)
             if feats is None:
@@ -676,8 +936,11 @@ class SlamLongModel(SlamBaseModel):
             self.frozen_acc = np.zeros(small.shape, np.float32)
             self.edge_acc = np.zeros(small.shape, np.float32)
             self.frozen_pts_low = np.zeros(small.shape, np.uint8)
+            self.noise_ban = np.zeros(small.shape, np.uint8)
             self.mover_acc = np.zeros(small.shape, np.float32)
             self._prev_small = None
+        if self.noise_ban is not None:
+            np.subtract(self.noise_ban, 1, out=self.noise_ban, where=self.noise_ban > 0)
         if self._prev_small is not None:
             d = cv2.absdiff(small, self._prev_small)
             if float(d.mean()) > 1.0:  # сцена меняется (дрон едет)
@@ -690,12 +953,16 @@ class SlamLongModel(SlamBaseModel):
         self._prev_small = small
 
     def _update_mover_acc(self):
+        """Накопленная карта областей движущихся объектов: выпуклые оболочки кластеров (+ круги у точек)."""
         if self.mover_acc is None:
             return
         m = np.zeros(self.mover_acc.shape, np.uint8)
-        mv = self.cls == CLS_MOVING
-        for x, y in self.cur[mv]:
-            cv2.circle(m, (int(x / 4), int(y / 4)), 5, 255, -1)
+        for cl in self.mov_clusters:
+            q = np.round(cl / 4.0).astype(np.int32)
+            for x, y in q:
+                cv2.circle(m, (int(x), int(y)), 3, 255, -1)
+            if len(q) >= 3:
+                cv2.fillConvexPoly(m, cv2.convexHull(q), 255)
         self.mover_acc = 0.8 * self.mover_acc + 0.2 * (m > 0).astype(np.float32)
 
     def get_frozen_mask(self):
@@ -738,8 +1005,12 @@ class SlamLongModel(SlamBaseModel):
         """Маска «крупных» препятствий (плотная ячейка карты) для get_wpoints()."""
         return self.wbig
 
+    def get_wconf(self):
+        """Уверенность 0..1 (по неопределённости высоты) для get_wpoints()."""
+        return self.wconf
+
     def get_calibration(self):
-        return {"foe_x": self.xf, "horizon_y": self.fy, "G": self.G, "g": self._last_g, "ok": self.calib_ok}
+        return {"foe_x": self.xf, "horizon_y": self.fy, "G": self.D, "g": self._last_g, "ok": self.calib_ok}
 
     def get_foe(self):
         """(x, y) центра расширения потока / горизонта в пикселях текущего кадра или None."""
@@ -750,4 +1021,18 @@ class SlamLongModel(SlamBaseModel):
         return float(foe[0]), float(foe[1])
 
     def get_class_counts(self):
-        return {cl: int((self.cls == cl).sum()) for cl in (CLS_UNKNOWN, CLS_ROAD, CLS_OBST, CLS_FROZEN, CLS_MOVING)}
+        return {cl: int((self.cls == cl).sum()) for cl in ALL_CLASSES}
+
+    def get_track_stats(self):
+        """Статистика жизни точек: число, возраст max/mean (кадров), средняя жизнь завершённых, срывы за ~100 кадров."""
+        n = len(self.age)
+        return {"n": n,
+                "age_max": int(self.age.max()) if n else 0,
+                "age_mean": float(self.age.mean()) if n else 0.0,
+                "life_mean": float(np.mean(self.life)) if len(self.life) else 0.0,
+                "slips": int(sum(self.slip_recent)),
+                "noise_dropped": self.n_noise_dropped}
+
+    def get_mover_clusters(self):
+        """Кластеры точек движущихся объектов: список np[k,2] (пиксели текущего кадра)."""
+        return self.mov_clusters

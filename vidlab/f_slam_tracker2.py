@@ -4,13 +4,17 @@ from PySide6.QtCore import Qt, QPointF, QRectF
 from PySide6.QtGui import QPainter, QPen, QColor, QBrush
 
 from .f_slam_tracker import FilterSlamTracker
-from .m_slam_long import SlamLongModel, CLS_ROAD, CLS_OBST, CLS_MOVING
+from .m_slam_long import (SlamLongModel, CLS_UNKNOWN, CLS_ROAD, CLS_OBST, CLS_FROZEN, CLS_MOVING, CLS_LANDMARK,
+                          CLS_NOISE)
 
 # цвета классов точек (BGR для OpenCV)
 _CV_COLORS = {
     CLS_ROAD: (60, 200, 60),
     CLS_OBST: (40, 40, 255),
     CLS_MOVING: (255, 0, 255),
+    CLS_LANDMARK: (200, 160, 120),  # ориентиры (деревья, здания выше горизонта) - серо-голубые
+    CLS_FROZEN: (0, 140, 255),
+    CLS_NOISE: (150, 150, 150),
 }
 
 
@@ -27,6 +31,9 @@ class FilterSlamTracker2(FilterSlamTracker):
     def get_params_metadata(self):
         meta = super().get_params_metadata()
         meta["show_masks"] = {"type": "bool", "default": True}
+        meta["mask_block"] = {"type": "int", "min": 8, "max": 48, "default": 16}  # размер блока пикселизации маски, px
+        meta["show_noise"] = {"type": "bool", "default": False}  # показывать одиночные аномальные точки (шум)
+        meta["font_scale"] = {"type": "float", "min": 0.3, "max": 2.0, "default": 1.0}  # размер текста статуса
         return meta
 
     # --- ОБРАБОТКА КАДРА ---
@@ -57,24 +64,79 @@ class FilterSlamTracker2(FilterSlamTracker):
 
     def _draw_masks(self, frame):
         model = self.interactive_model
-        fm = model.get_frozen_mask()
-        if fm is not None and fm.shape[:2] == frame.shape[:2] and fm.any():
-            overlay = frame.copy()
-            overlay[fm > 0] = (255, 120, 0)
-            cv2.addWeighted(overlay, 0.35, frame, 0.65, 0, frame)
+        h, w = frame.shape[:2]
+        k = max(h / 540.0, 0.5)
 
+        # застывшая область (корпус дрона, экранная графика): полупрозрачная пикселизация блоками
+        fm = model.get_frozen_mask()
+        if fm is not None and fm.shape[:2] == (h, w) and fm.any():
+            b = int(self.get_param("mask_block", 16))
+            gw, gh = max(1, w // b), max(1, h // b)
+            sel = cv2.resize(fm, (gw, gh), interpolation=cv2.INTER_AREA) > 127
+            if sel.any():
+                overlay = frame.copy()
+                ys, xs = np.nonzero(sel)
+                for gy, gx in zip(ys, xs):
+                    x0, y0 = int(gx * w / gw), int(gy * h / gh)
+                    x1, y1 = int((gx + 1) * w / gw), int((gy + 1) * h / gh)
+                    cv2.rectangle(overlay, (x0, y0), (x1, y1), (255, 120, 0), -1)
+                cv2.addWeighted(overlay, 0.35, frame, 0.65, 0, frame)
+                for gy, gx in zip(ys, xs):  # тонкая сетка блоков
+                    x0, y0 = int(gx * w / gw), int(gy * h / gh)
+                    x1, y1 = int((gx + 1) * w / gw), int((gy + 1) * h / gh)
+                    cv2.rectangle(frame, (x0, y0), (x1 - 1, y1 - 1), (255, 160, 60), 1)
+
+        # движущиеся объекты - области по кластерам точек (выпуклые оболочки, накопленные во времени)
         mm = model.get_mover_mask()
-        if mm is not None and mm.shape[:2] == frame.shape[:2] and mm.any():
+        if mm is not None and mm.shape[:2] == (h, w) and mm.any():
+            overlay = frame.copy()
+            overlay[mm > 0] = (255, 0, 255)
+            cv2.addWeighted(overlay, 0.3, frame, 0.7, 0, frame)
             cnts, _ = cv2.findContours(mm, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            cv2.drawContours(frame, cnts, -1, (255, 0, 255), max(2, frame.shape[0] // 270))
+            cv2.drawContours(frame, cnts, -1, (255, 0, 255), max(2, int(2 * k)))
+        for cl in model.get_mover_clusters():
+            cx, cy = cl.mean(0)
+            cv2.putText(frame, str(len(cl)), (int(cx), int(cy)), cv2.FONT_HERSHEY_SIMPLEX, 0.6 * k,
+                        (255, 255, 255), max(1, int(1.5 * k)), cv2.LINE_AA)
+
+    def _put_status(self, frame, lines):
+        """Строки статуса снизу кадра; если строка шире кадра - шрифт уменьшается до влезания (font_scale - множитель)."""
+        h, w = frame.shape[:2]
+        k = max(h / 540.0, 0.5) * self.get_param("font_scale", 1.0)
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        margin = int(8 * k)
+        items = []
+        for line in lines:
+            scale, thick = 0.7 * k, max(1, int(1.5 * k))
+            (tw, th), base = cv2.getTextSize(line, font, scale, thick)
+            if tw > w - 2 * margin:
+                scale *= (w - 2 * margin) / tw
+                thick = max(1, int(thick * (w - 2 * margin) / tw))
+                (tw, th), base = cv2.getTextSize(line, font, scale, thick)
+            items.append((line, scale, thick, th, base))
+        gap = int(6 * k)
+        bar_h = sum(it[3] + it[4] + gap for it in items) + gap
+        y_top = max(0, h - bar_h)
+        overlay = frame.copy()
+        cv2.rectangle(overlay, (0, y_top), (w, h), (0, 0, 0), -1)
+        cv2.addWeighted(overlay, 0.5, frame, 0.5, 0, frame)
+        y = y_top + gap
+        for line, scale, thick, th, base in items:
+            y += th
+            cv2.putText(frame, line, (margin, y), font, scale, (255, 255, 255), thick, cv2.LINE_AA)
+            y += base + gap
 
     def _draw_motion_cv(self, frame):
-        pts = self.interactive_model.get_points()
+        model = self.interactive_model
+        pts = model.get_points()
         h, w = frame.shape[:2]
         k = max(h / 540.0, 0.5)
         r = max(2, int(2 * k))
+        show_noise = self.get_param("show_noise", False)
 
         for p in pts:
+            if p['cls'] == CLS_NOISE and not show_noise:
+                continue
             x, y = map(int, p['pt'])
             color = _CV_COLORS.get(p['cls'])
             if color is None:  # неизвестный класс: градиент по возрасту
@@ -82,27 +144,31 @@ class FilterSlamTracker2(FilterSlamTracker):
                 color = (int(160 + 60 * t), int(160 - 60 * t), int(160 - 60 * t))
             cv2.circle(frame, (x, y), r, color, -1)
 
-        foe = self.interactive_model.get_foe()
+        foe = model.get_foe()
         if foe is not None:  # найденный горизонт и центр расширения потока (голубое)
             fx, fy = int(foe[0]), int(foe[1])
             cv2.line(frame, (0, fy), (w, fy), (255, 255, 0), 1)
             cv2.drawMarker(frame, (fx, fy), (255, 255, 0), cv2.MARKER_CROSS, int(24 * k), 2)
 
-        counts = self.interactive_model.get_class_counts()
-        cal = self.interactive_model.get_calibration()
-        turning = " TURN" if getattr(self.interactive_model, "turning", False) else ""
+        cnt = model.get_class_counts()
+        cal = model.get_calibration()
+        st = model.get_track_stats()
+        flags = ""
+        if getattr(model, "turning", False):
+            flags += " TURN"
         if not cal.get("ok", True):
-            turning += " UNCAL"
-        status = (f"SLAM2: pts {len(pts)} | road {counts[CLS_ROAD]} obst {counts[CLS_OBST]} "
-                  f"move {counts[CLS_MOVING]} | horizon y={cal['horizon_y']:.0f} foe x={cal['foe_x']:.0f}{turning}"
-                  if cal['horizon_y'] is not None else f"SLAM2: pts {len(pts)}")
-
-        bar_h = int(30 * k)
-        overlay = frame.copy()
-        cv2.rectangle(overlay, (0, h - bar_h), (w, h), (0, 0, 0), -1)
-        cv2.addWeighted(overlay, 0.5, frame, 0.5, 0, frame)
-        cv2.putText(frame, status, (int(15 * k), h - int(8 * k)), cv2.FONT_HERSHEY_SIMPLEX,
-                    0.7 * k, (255, 255, 255), max(1, int(1.5 * k)), cv2.LINE_AA)
+            flags += " UNCAL"
+        if getattr(model, "blurred", False):
+            flags += " BLUR"
+        lines = [
+            f"SLAM2: pts {st['n']} | age max {st['age_max']} mean {st['age_mean']:.0f} | life avg {st['life_mean']:.0f}"
+            f" | slips {st['slips']}",
+            f"road {cnt[CLS_ROAD]} obst {cnt[CLS_OBST]} land {cnt[CLS_LANDMARK]} frozen {cnt[CLS_FROZEN]} "
+            f"move {cnt[CLS_MOVING]} noise {cnt[CLS_NOISE]} unk {cnt[CLS_UNKNOWN]}",
+        ]
+        if cal['horizon_y'] is not None:
+            lines.append(f"horizon y={cal['horizon_y']:.0f} foe x={cal['foe_x']:.0f} step {cal['g']:.3f}h{flags}")
+        self._put_status(frame, lines)
 
     # --- ОТРИСОВКА QPAINTER: радар и вид сбоку по новым 3D-точкам ---
 
@@ -150,7 +216,7 @@ class FilterSlamTracker2(FilterSlamTracker):
                 if c == CLS_OBST:
                     painter.setBrush(QBrush(QColor(255, 50, 50, 230 if b else 90)))
                     painter.drawEllipse(QPointF(px, py), 3 if b else 1.5, 3 if b else 1.5)
-                else:  # дорога
+                elif c == CLS_ROAD:  # дорога / рельеф; ориентиры (выше горизонта) на радаре не показываем
                     painter.setBrush(QBrush(QColor(0, 255, 100, 70)))
                     painter.drawEllipse(QPointF(px, py), 1.5, 1.5)
 
@@ -199,6 +265,9 @@ class FilterSlamTracker2(FilterSlamTracker):
                 if c == CLS_OBST:
                     painter.setBrush(QBrush(QColor(255, 100, 0, 230 if b else 100)))
                     painter.drawEllipse(QPointF(px, py), 2.5 if b else 1.5, 2.5 if b else 1.5)
+                elif c == CLS_LANDMARK:  # ориентиры - серо-голубые, не препятствия
+                    painter.setBrush(QBrush(QColor(120, 160, 200, 110)))
+                    painter.drawEllipse(QPointF(px, py), 1.5, 1.5)
                 else:
                     painter.setBrush(QBrush(QColor(0, 255, 100, 90)))
                     painter.drawEllipse(QPointF(px, py), 1.5, 1.5)
