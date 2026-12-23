@@ -4,15 +4,10 @@
     <option name="autoReloadType" value="SELECTIVE" />
   </component>
   <component name="ChangeListManager">
-    <list default="true" id="15755ab8-a5ee-46e6-bc25-792b1a0fedbd" name="Changes" comment="slam with stable casses">
-      <change afterPath="$PROJECT_DIR$/vidlab/f_slam_2d.py" afterDir="false" />
-      <change afterPath="$PROJECT_DIR$/vidlab/m_slam_2d.py" afterDir="false" />
+    <list default="true" id="15755ab8-a5ee-46e6-bc25-792b1a0fedbd" name="Changes" comment="2d slam">
       <change beforePath="$PROJECT_DIR$/.idea/workspace.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/workspace.xml" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/CLAUDE.md" beforeDir="false" afterPath="$PROJECT_DIR$/CLAUDE.md" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/vidlab/f_slam_tracker.py" beforeDir="false" afterPath="$PROJECT_DIR$/vidlab/f_slam_tracker.py" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/vidlab/f_slam_tracker2.py" beforeDir="false" afterPath="$PROJECT_DIR$/vidlab/f_slam_tracker2.py" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/vidlab/m_project_ext.py" beforeDir="false" afterPath="$PROJECT_DIR$/vidlab/m_project_ext.py" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/vidlab/m_slam_long.py" beforeDir="false" afterPath="$PROJECT_DIR$/vidlab/m_slam_long.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/vidlab/m_slam_2d.py" beforeDir="false" afterPath="$PROJECT_DIR$/vidlab/m_slam_2d.py" afterDir="false" />
     </list>
     <option name="SHOW_DIALOG" value="false" />
     <option name="HIGHLIGHT_CONFLICTS" value="true" />
@@ -106,14 +101,6 @@
       <option name="number" value="Default" />
       <option name="presentableId" value="Default" />
       <updated>1770555790742</updated>
-    </task>
-    <task id="LOCAL-00022" summary="scene detector base">
-      <option name="closed" value="true" />
-      <created>1770753273006</created>
-      <option name="number" value="00022" />
-      <option name="presentableId" value="LOCAL-00022" />
-      <option name="project" value="LOCAL" />
-      <updated>1770753273006</updated>
     </task>
     <task id="LOCAL-00023" summary="use filter params setter and getter">
       <option name="closed" value="true" />
@@ -499,11 +486,18 @@
       <option name="project" value="LOCAL" />
       <updated>1797934420802</updated>
     </task>
-    <option name="localTasksCounter" value="71" />
+    <task id="LOCAL-00071" summary="2d slam">
+      <option name="closed" value="true" />
+      <created>1797974982443</created>
+      <option name="number" value="00071" />
+      <option name="presentableId" value="LOCAL-00071" />
+      <option name="project" value="LOCAL" />
+      <updated>1797974982443</updated>
+    </task>
+    <option name="localTasksCounter" value="72" />
     <servers />
   </component>
   <component name="VcsManagerConfiguration">
-    <MESSAGE value="rіght mouse delete points" />
     <MESSAGE value="elipse ai tracking" />
     <MESSAGE value="trackinh ro bin file and two way auto/manual tracjing" />
     <MESSAGE value="fix trackrescan" />
@@ -528,7 +522,8 @@
     <MESSAGE value="wpoint side view" />
     <MESSAGE value="new slam tracker" />
     <MESSAGE value="slam with stable casses" />
-    <option name="LAST_COMMIT_MESSAGE" value="slam with stable casses" />
+    <MESSAGE value="2d slam" />
+    <option name="LAST_COMMIT_MESSAGE" value="2d slam" />
   </component>
   <component name="XDebuggerManager">
     <breakpoint-manager>

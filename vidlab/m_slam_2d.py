@@ -86,7 +86,11 @@ class Slam2dModel(SlamBaseModel):
         self.MOV_N = 5  # кадров подряд для признака «движется»
         self.CLUSTER_MIN = 3  # минимум точек в кластере движущихся
         self.CLUSTER_DIST = 0.06  # радиус кластера, доля ширины кадра
-        self.FROZEN_N = 15  # кадров «не движется при движущейся сцене» для прилипшей точки
+        self.FROZEN_N = 10  # кадров «не движется при движущейся сцене» для прилипшей точки
+        self.FZ_D = 0.3  # px/кадр: СЫРОЕ смещение (до компенсации поворота) застывшей точки
+        self.REF_MOVE = 1.0  # px/кадр: 85-й процентиль сырых смещений - «сцена движется», только тогда ищем застывших
+        self.REF_PCT = 85  # по высокому процентилю: графика может занимать большую часть точек
+        self.FZ_EXCL = 3  # кадров застывания, после которых точка уже не участвует в оценке поворота
         self.F_GAIN = 0.15  # сглаживание точки схода
         self.F_SPRING = 0.004  # тяга к horizon_y0 без наблюдений
         self.ROLL_LEAK = 0.97  # утечка отображаемого roll за кадр
@@ -200,7 +204,15 @@ class Slam2dModel(SlamBaseModel):
         d = (p1k - p0k) / span  # смещение за кадр
         cl = self.cls[keep]
         ag = self.age[keep]
-        w0 = np.where((cl == CLS_NEW) | (cl == CLS_BG), 0.3 + np.log1p(ag), 0.0)
+        # застывшие (графика, корпус) определяются по СЫРОМУ смещению, до любой компенсации: у них нет ни поворота,
+        # ни разлёта. Эталон движения сцены - высокий процентиль, потому что графика может занимать большинство точек.
+        dm = np.hypot(d[:, 0], d[:, 1])
+        scene_moves = False
+        if len(dm) >= self.MIN_FIT_PTS:
+            scene_moves = float(np.percentile(dm, self.REF_PCT)) >= self.REF_MOVE
+        stat_now = (dm < self.FZ_D) & scene_moves
+        fz_prev = self.frz[keep] >= self.FZ_EXCL
+        w0 = np.where(((cl == CLS_NEW) | (cl == CLS_BG)) & ~stat_now & ~fz_prev, 0.3 + np.log1p(ag), 0.0)
 
         t, rho, s, nused = np.zeros(2), 0.0, 0.0, 0
         fit = None
@@ -247,7 +259,7 @@ class Slam2dModel(SlamBaseModel):
             self.tr_f[:, -1] = idx
             self.tr_p[:, -1] = self.pos
 
-        self._classify(e, d, pred, s, idx, w, h)
+        self._classify(e, d, pred, s, idx, w, h, stat_now, scene_moves)
         self._update_F(fit, F_prev, rt, tt, c, w, h)
         self._update_masks(w, h)
 
@@ -351,16 +363,20 @@ class Slam2dModel(SlamBaseModel):
 
     # ------------------------------------------------------------------ классы
 
-    def _classify(self, e, d, pred, s, idx, w, h):
+    def _classify(self, e, d, pred, s, idx, w, h, stat_now, scene_moves):
         n = len(self.pos)
         self.mov_clusters = []
         if n == 0:
             return
+        # застывание - только по сырому смещению (без подгонки), поэтому работает и когда подгонка не удалась
+        if scene_moves:
+            self.frz = np.where(stat_now, self.frz + 1, np.maximum(self.frz - 2, 0)).astype(np.int16)
+        fzs = (self.frz >= self.FROZEN_N) | stat_now  # их остатки не анализируем: они не часть сцены
         if self.fit_ok:
             en = np.hypot(e[:, 0], e[:, 1])
             evn_prev = np.hypot(self.ev[:, 0], self.ev[:, 1])
             # срыв трекинга: резкий скачок остатка у ранее спокойной точки
-            slip = (en > max(6.0, 5.0 * s)) & (evn_prev < 1.0) & (self.age >= 8)
+            slip = (en > max(6.0, 5.0 * s)) & (evn_prev < 1.0) & (self.age >= 8) & ~fzs
             if slip.any():
                 j = np.flatnonzero(slip)
                 self.slips[j] += 1
@@ -373,15 +389,13 @@ class Slam2dModel(SlamBaseModel):
                 self.tr_p[j] = 0
                 self.tr_f[j, -1], self.tr_p[j, -1] = keep_f, keep_p
                 self.slip_recent.extend([idx] * len(j))
-            ok_pt = ~slip
+            ok_pt = ~slip & ~fzs
             self.ev[ok_pt] = (0.7 * self.ev[ok_pt] + 0.3 * e[ok_pt]).astype(np.float32)
+            self.ev[fzs] *= 0.5
+            self.movc[fzs] = 0
             evn = np.hypot(self.ev[:, 0], self.ev[:, 1])
             cand = (evn > self.MOV_THR) & (self.age >= self.NEW_AGE) & ok_pt
             self.movc = np.where(cand, self.movc + 1, np.maximum(self.movc - 1, 0)).astype(np.int16)
-            pm, dm = np.hypot(pred[:, 0], pred[:, 1]), np.hypot(d[:, 0], d[:, 1])
-            ref = (pm >= 1.0) & ok_pt
-            self.frz = np.where(ref & (dm < 0.25 * pm), self.frz + 1,
-                                np.where(ref, np.maximum(self.frz - 2, 0), self.frz)).astype(np.int16)
 
         fz = self.frz >= self.FROZEN_N
         mvc = (self.movc >= self.MOV_N) & ~fz
@@ -513,13 +527,17 @@ class Slam2dModel(SlamBaseModel):
         x1, y1, x2, y2 = roi
         maxc = int(self.get_param("max_corners", 300))
         md = int(self.get_param("min_distance", 25))
-        if len(self.pos) >= maxc:
+        live = self.cls != CLS_FROZEN  # застывшие не занимают бюджет: реальной сцене остаются все max_corners
+        if int(live.sum()) >= maxc:
             return
         self.bans = [b for b in self.bans if b[2] > idx]
         mask = np.zeros(gray.shape, np.uint8)
         mask[y1:y2, x1:x2] = 255
         for x, y in self.pos:
             cv2.circle(mask, (int(x), int(y)), md, 0, -1)
+        fzm = self.get_frozen_mask()
+        if fzm is not None and fzm.shape == mask.shape:
+            mask[fzm > 0] = 0
         for bx, by, _ in self.bans:
             cv2.circle(mask, (int(bx), int(by)), max(12, md // 2), 0, -1)
         third = max(1, (x2 - x1) // 3)
@@ -527,7 +545,7 @@ class Slam2dModel(SlamBaseModel):
         quota = maxc // 3
         new = []
         for za, zb in bounds:
-            inzone = int(((self.pos[:, 0] >= za) & (self.pos[:, 0] < zb)).sum()) if len(self.pos) else 0
+            inzone = int(((self.pos[:, 0] >= za) & (self.pos[:, 0] < zb) & live).sum()) if len(self.pos) else 0
             need = quota - inzone
             if need <= 0:
                 continue
@@ -571,7 +589,7 @@ class Slam2dModel(SlamBaseModel):
             return []
         n_last = int(n_last or self.get_param("trail_len", 30))
         n_last = max(2, min(n_last, self.Ts))
-        ii = np.flatnonzero((self.age >= min_age) & (self.cls != CLS_NOISE))
+        ii = np.flatnonzero((self.age >= min_age) & (self.cls != CLS_NOISE) & (self.cls != CLS_FROZEN))
         if len(ii) == 0:
             return []
         c = np.array([self.img_wh[0] / 2.0, self.img_wh[1] / 2.0])
