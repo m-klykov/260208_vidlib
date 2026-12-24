@@ -24,6 +24,7 @@ from collections import deque
 from .m_slam_base import SlamBaseModel
 
 CLS_NEW, CLS_BG, CLS_FROZEN, CLS_MOVER, CLS_NOISE = 0, 1, 2, 3, 4
+K_UNK, K_ROAD, K_OBST, K_LAND = 0, 1, 2, 3  # статус стабильной точки (поверх класса BG)
 CLASS_NAMES = {CLS_NEW: "new", CLS_BG: "bg", CLS_FROZEN: "frozen", CLS_MOVER: "mover", CLS_NOISE: "noise"}
 
 
@@ -98,6 +99,19 @@ class Slam2dModel(SlamBaseModel):
         self.TRAIL_EPS = 1.0  # допуск упрощения траекторий, px
         self.NOISE_BAN = 40  # кадров запрета досева на месте удалённой аномалии
         self.SPEED_K = 2.0  # масштаб разлёта -> шаг пути на мини-карте
+        # дорога / препятствия: r = реальный поток / поток плоскости земли, копится по истории точки
+        self.FORGET = 0.985  # забывание накопленных sw, swr за кадр
+        self.MIN_FLOW = 0.5  # px/кадр: поток плоскости меньше - r не измеряем
+        self.MIN_DY = 0.03  # доля высоты кадра: ближе к горизонту r и расстояние не определяем
+        self.W_CAP = 25.0  # потолок веса одного кадра (px^2)
+        self.SW_MIN = 15.0  # минимум накопленного веса для статуса дорога/препятствие
+        self.R_BANDS = 6  # полос по высоте кадра для опорной дороги r_ref(y)
+        self.DR = 0.3  # превышение r над дорогой для препятствия (hrel ~ 0.25); дорога - ниже DR/2
+        self.MIN_REF_PTS = 10  # минимум надёжных точек для опорной дороги
+        self.CORRIDOR = 1.5  # полуширина коридора перед дроном (высоты камеры): по нему берётся опорная дорога
+        # опорное r дороги зажато около 1: плоскость уже подогнана по дороге, опора лишь поправляет мелкий наклон и
+        # не даёт препятствию, занявшему весь коридор, самому стать «дорогой»
+        self.REF_LIM = (0.8, 1.15)
 
     # ------------------------------------------------------------------ состояние
 
@@ -116,6 +130,12 @@ class Slam2dModel(SlamBaseModel):
         self.movc = np.zeros(0, np.int16)
         self.frz = np.zeros(0, np.int16)
         self.slips = np.zeros(0, np.int8)
+        self.sw = np.zeros(0, np.float32)  # накопленный вес измерений r
+        self.swr = np.zeros(0, np.float32)  # накопленная сумма вес*r
+        self.kind = np.zeros(0, np.int8)  # K_UNK / K_ROAD / K_OBST / K_LAND
+        self.gx = np.zeros(0, np.float32)  # положение на карте сверху (высоты камеры), NaN - нет
+        self.gz = np.zeros(0, np.float32)
+        self.hr = np.zeros(0, np.float32)  # высота над дорогой в высотах камеры
         self.tr_f = np.full((0, Ts), -1, np.int32)
         self.tr_p = np.zeros((0, Ts, 2), np.float32)
         self.next_id = 0
@@ -141,6 +161,9 @@ class Slam2dModel(SlamBaseModel):
         self._frozen_cache = None
         self._mover_cache = None
         self.mov_clusters = []
+        self.obst_clusters = []
+        self.obst_acc = None
+        self._obst_cache = None
         self.fit_ok = False
         self.fit_n = 0
         self.fit_s = 0.0
@@ -226,6 +249,8 @@ class Slam2dModel(SlamBaseModel):
         e = d - pred
 
         self._select(keep)
+        if fit is not None and self.fit_ok and fit["mode"] == "plane":
+            self._accumulate_r(p0k, d, pred, fit, c, h, span, stat_now)
         self.pos = p1k.astype(np.float32)
         self.age = self.age + span
 
@@ -261,6 +286,7 @@ class Slam2dModel(SlamBaseModel):
 
         self._classify(e, d, pred, s, idx, w, h, stat_now, scene_moves)
         self._update_F(fit, F_prev, rt, tt, c, w, h)
+        self._update_kinds(w, h)
         self._update_masks(w, h)
 
     def _irls(self, A, b, w0, ridge):
@@ -384,6 +410,11 @@ class Slam2dModel(SlamBaseModel):
                 self.ev[j] = 0
                 self.movc[j] = 0
                 self.frz[j] = 0
+                self.sw[j] = 0
+                self.swr[j] = 0
+                self.kind[j] = K_UNK
+                self.gx[j] = np.nan
+                self.gz[j] = np.nan
                 keep_f, keep_p = self.tr_f[j, -1].copy(), self.tr_p[j, -1].copy()
                 self.tr_f[j] = -1
                 self.tr_p[j] = 0
@@ -444,6 +475,103 @@ class Slam2dModel(SlamBaseModel):
             out.append(P[comp])
         return out
 
+    # ------------------------------------------------------------------ дорога / препятствия
+
+    def _accumulate_r(self, p0k, d, pred, fit, c, h, span, stat_now):
+        """
+        r точки = масштаб её потока относительно потока плоскости земли g (после вычета сдвига кадра и roll).
+        Дорога: r~1; точка на высоте Hp над дорогой: r = h/(h-Hp). Копится по всей истории (вес |g|^2).
+        """
+        n = len(p0k)
+        f = self.FORGET ** span
+        self.sw *= f
+        self.swr *= f
+        if n == 0:
+            return
+        r_ = p0k - c
+        base = fit["t"] + fit["rho"] * np.column_stack((-r_[:, 1], r_[:, 0]))
+        g = pred - base
+        g2 = (g * g).sum(1)
+        okp = (p0k[:, 1] > fit["F_fit"][1] + self.MIN_DY * h) & (g2 > self.MIN_FLOW ** 2) & \
+              ((self.cls == CLS_NEW) | (self.cls == CLS_BG)) & ~stat_now & (self.frz < self.FZ_EXCL)
+        if okp.any():
+            rr = np.clip(((d[okp] - base[okp]) * g[okp]).sum(1) / g2[okp], 0.2, 6.0)
+            wt = np.minimum(g2[okp], self.W_CAP) * span
+            self.sw[okp] += wt
+            self.swr[okp] += wt * rr
+
+    def _update_kinds(self, w, h):
+        """Статусы стабильных точек: дорога / препятствие / ориентир; положение (X, Z) на карте сверху."""
+        n = len(self.pos)
+        self.obst_clusters = []
+        if n == 0 or self.F is None:
+            return
+        kind = self.kind
+        Fx, Fy = float(self.F[0]), float(self.F[1])
+        y = self.pos[:, 1]
+        stable = (self.cls == CLS_BG)
+        kind[~stable] = K_UNK
+        land = stable & (y < Fy - 0.01 * h)
+        kind[land] = K_LAND
+        low = stable & (y >= Fy + self.MIN_DY * h)
+        rel = low & (self.sw >= self.SW_MIN)
+        kind[stable & ~land & ~rel] = K_UNK
+        ii = np.flatnonzero(rel)
+        if len(ii) >= self.MIN_REF_PTS:
+            r_e = self.swr[ii] / np.maximum(self.sw[ii], 1e-6)
+            yy = y[ii]
+            edges = np.linspace(Fy + self.MIN_DY * h, h, self.R_BANDS + 1)
+            # опорная дорога - коридор прямо перед дроном (|X| = |x-xf|/(y-yh)); обочины и валы в неё не входят.
+            # Если в коридоре точек нет (дорога без текстуры), опора - вся ширина кадра.
+            corr = np.abs(self.pos[ii, 0] - Fx) < self.CORRIDOR * np.maximum(yy - Fy, 1.0)
+            cen, med = [], []
+            for pick in (corr, np.ones(len(ii), bool)):
+                for a, b in zip(edges[:-1], edges[1:]):
+                    m = (yy >= a) & (yy < b + 1e-6) & pick
+                    if m.sum() >= 4:
+                        cen.append(0.5 * (a + b))
+                        med.append(float(np.median(r_e[m])))
+                if cen:
+                    break
+            if cen:
+                rref = np.clip(np.interp(yy, cen, med), *self.REF_LIM)
+                dd = r_e - rref
+                prev = kind[ii]
+                # выше дороги - препятствие; сильно медленнее дороги (едет вместе с нами, яма, шум) - неизвестно
+                newk = np.where(dd > self.DR, K_OBST, np.where(dd < -self.DR, K_UNK, np.where(np.abs(dd) < 0.5 * self.DR, K_ROAD,
+                                np.where((prev == K_OBST) | (prev == K_ROAD), prev, K_UNK)))).astype(np.int8)
+                ob = np.flatnonzero(newk == K_OBST)
+                if len(ob):  # препятствие - кластер >= CLUSTER_MIN точек, одиночные не считаем
+                    P = self.pos[ii[ob]].astype(np.float64)
+                    dist = np.linalg.norm(P[:, None, :] - P[None, :, :], axis=2)
+                    near = (dist < self.CLUSTER_DIST * w).sum(1) - 1
+                    single = near < self.CLUSTER_MIN - 1
+                    newk[ob[single]] = K_UNK
+                    for comp in self._components(P[~single], self.CLUSTER_DIST * w):
+                        if len(comp) >= self.CLUSTER_MIN:
+                            self.obst_clusters.append(comp)
+                kind[ii] = newk
+                # положение на карте сверху по сглаженному r (в высотах камеры): Z=f/(dy*r), X=(x-xf)/(dy*r)
+                gi = ii[(newk == K_ROAD) | (newk == K_OBST)]
+                if len(gi):
+                    fpx = (w / 2.0) / np.tan(np.radians(self.get_param("fov_h", 111.0)) / 2.0)
+                    rg = np.clip(self.swr[gi] / np.maximum(self.sw[gi], 1e-6), 0.3, 5.0)
+                    dy = np.maximum(y[gi] - Fy, self.MIN_DY * h)
+                    Zn = fpx / (dy * rg)
+                    Xn = (self.pos[gi, 0] - Fx) / (dy * rg)
+                    old_ok = np.isfinite(self.gz[gi])
+                    a = 0.4
+                    self.gz[gi] = np.where(old_ok, (1 - a) * self.gz[gi] + a * Zn, Zn)
+                    self.gx[gi] = np.where(old_ok, (1 - a) * self.gx[gi] + a * Xn, Xn)
+                    self.hr[gi] = 1.0 - 1.0 / rg
+            else:
+                kind[ii] = K_UNK
+        else:
+            kind[ii] = K_UNK
+        bad = (kind != K_ROAD) & (kind != K_OBST)
+        self.gx[bad] = np.nan
+        self.gz[bad] = np.nan
+
     # ------------------------------------------------------------------ точка схода (горизонт)
 
     def _update_F(self, fit, F_prev, rt, tt, c, w, h):
@@ -475,7 +603,9 @@ class Slam2dModel(SlamBaseModel):
         if self.frozen_acc is None or self.frozen_acc.shape != (gh, gw):
             self.frozen_acc = np.zeros((gh, gw), np.float32)
             self.mover_acc = np.zeros((gh, gw), np.float32)
+            self.obst_acc = np.zeros((gh, gw), np.float32)
         self.frozen_acc *= 0.98
+        self.obst_acc *= 0.9
         self.mover_acc *= 0.9
         if len(self.pos) > 0:
             fz = self.cls == CLS_FROZEN
@@ -490,13 +620,19 @@ class Slam2dModel(SlamBaseModel):
                 tmp = np.zeros_like(self.mover_acc)
                 cv2.fillConvexPoly(tmp, hull, 1.0)
                 self.mover_acc = np.maximum(self.mover_acc, tmp)
+        for comp in self.obst_clusters:
+            hull = cv2.convexHull((comp / 8).astype(np.float32)).astype(np.int32)
+            tmp = np.zeros_like(self.obst_acc)
+            cv2.fillConvexPoly(tmp, hull, 1.0)
+            self.obst_acc = np.maximum(self.obst_acc, tmp)
         self._frozen_cache = None
         self._mover_cache = None
+        self._obst_cache = None
 
     # ------------------------------------------------------------------ массивы точек
 
     def _pt_arrays(self):
-        return ("pos", "age", "pid", "cls", "ev", "movc", "frz", "slips", "tr_f", "tr_p")
+        return ("pos", "age", "pid", "cls", "ev", "movc", "frz", "slips", "sw", "swr", "kind", "gx", "gz", "hr", "tr_f", "tr_p")
 
     def _select(self, keep):
         if len(keep) != len(self.pos):
@@ -518,7 +654,9 @@ class Slam2dModel(SlamBaseModel):
         trp[:, -1] = xy
         add = {"pos": xy, "age": np.zeros(m, np.int32), "pid": np.arange(self.next_id, self.next_id + m, dtype=np.int64),
                "cls": np.full(m, CLS_NEW, np.int8), "ev": np.zeros((m, 2), np.float32), "movc": np.zeros(m, np.int16),
-               "frz": np.zeros(m, np.int16), "slips": np.zeros(m, np.int8), "tr_f": trf, "tr_p": trp}
+               "frz": np.zeros(m, np.int16), "slips": np.zeros(m, np.int8), "sw": np.zeros(m, np.float32),
+               "swr": np.zeros(m, np.float32), "kind": np.zeros(m, np.int8), "gx": np.full(m, np.nan, np.float32),
+               "gz": np.full(m, np.nan, np.float32), "hr": np.zeros(m, np.float32), "tr_f": trf, "tr_p": trp}
         self.next_id += m
         for name in self._pt_arrays():
             setattr(self, name, np.concatenate((getattr(self, name), add[name])))
@@ -560,7 +698,8 @@ class Slam2dModel(SlamBaseModel):
     # ------------------------------------------------------------------ геттеры для фильтра
 
     def get_points(self):
-        return [{'pt': self.pos[i], 'age': int(self.age[i]), 'cls': int(self.cls[i]), 'id': int(self.pid[i])}
+        return [{'pt': self.pos[i], 'age': int(self.age[i]), 'cls': int(self.cls[i]), 'id': int(self.pid[i]),
+                 'kind': int(self.kind[i])}
                 for i in range(len(self.pos))]
 
     def get_foe(self):
@@ -569,6 +708,31 @@ class Slam2dModel(SlamBaseModel):
 
     def get_class_counts(self):
         return {name: int((self.cls == c).sum()) for c, name in CLASS_NAMES.items()}
+
+    def get_kind_counts(self):
+        return {"road": int((self.kind == K_ROAD).sum()), "obst": int((self.kind == K_OBST).sum()),
+                "land": int((self.kind == K_LAND).sum())}
+
+    def get_ground_points(self):
+        """Точки дороги и препятствий для карты сверху: [(X, Z, hrel, kind, age)], единицы - высоты камеры."""
+        sel = ((self.kind == K_ROAD) | (self.kind == K_OBST)) & np.isfinite(self.gz) & np.isfinite(self.gx)
+        return [(float(self.gx[i]), float(self.gz[i]), float(self.hr[i]), int(self.kind[i]), int(self.age[i]))
+                for i in np.flatnonzero(sel)]
+
+    def get_nearest_obstacle(self):
+        """Расстояние (высоты камеры) до ближайшей точки препятствия или None."""
+        sel = (self.kind == K_OBST) & np.isfinite(self.gz)
+        return float(self.gz[sel].min()) if sel.any() else None
+
+    def get_obst_mask(self):
+        if self.obst_acc is None or self.img_wh is None:
+            return None
+        if self._obst_cache is None:
+            low = ((self.obst_acc > 0.3) * 255).astype(np.uint8)
+            self._obst_cache = cv2.resize(low, self.img_wh, interpolation=cv2.INTER_NEAREST)
+            if self.F is not None:  # выше горизонта препятствий не бывает (хвост маски от прежних кадров)
+                self._obst_cache[:max(0, int(self.F[1]))] = 0
+        return self._obst_cache
 
     def get_track_stats(self):
         n = len(self.pos)
